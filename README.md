@@ -25,3 +25,7 @@ Read [`doc/deployment.md`](./doc/deployment.md) to learn how to deploy this app 
 
 To dive into the implementation of the flows that support the demo app features, please refer to
 [Pi Demo App Flows](./FLOWS.md).
+
+## App Pionieri · Pi Mainnet
+
+Il dominio Vercel di App Pionieri è https://apppionieri.vercel.app. Non confonderlo con Chat Pionieri Testnet. Prima di promuovere un aggiornamento, verifica il commit del dominio attivo: per il riferimento del 16 dicembre 2026 il deploy serviva `7e5a788` da `fix/blob-media-loading` mentre Main era `3e3cb0f`. Non sostituire le correzioni già online con una build del vecchio Main. Dopo il merge, verifica il commit servito dal dominio e rileggi l’osservazione R9. L’osservazione del deploy non certifica login, allegati o pagamenti.
