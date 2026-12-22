@@ -29,7 +29,7 @@
     "express-session": "^1.18.1",
     "mongodb": "^6.12.0",
     "morgan": "^1.10.0",
-    "pi-backend": "^1.0.0"
+    "pi-backend": "file:./vendor/pi-backend-1.0.0-912658a.tgz"
   },
   "devDependencies": {
     "@types/cookie-parser": "^1.4.8",

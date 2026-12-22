@@ -10,6 +10,8 @@ WORKDIR /usr/src/app
 # where available (npm@5+)
 COPY package.json ./
 COPY yarn.lock ./
+# pi-backend 1.0.0 isn't on npm yet: package.json installs it from this file (see doc/subscription-processing.md).
+COPY vendor/pi-backend-1.0.0-912658a.tgz ./vendor/
 
 # When building for production, use the lockfile as-is:
 RUN yarn install --frozen-lockfile
