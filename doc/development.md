@@ -6,7 +6,7 @@ This document explains how to set up a development environment and run the Pi Pl
 
 This guide assumes you have the following installed on your development machine:
 
-- Node.js (recommended: v18 LTS or v20 LTS)
+- Node.js 22.12 or later (the backend depends on `pi-backend` 1.x, which needs it)
 - Docker or MongoDB (MongoDB 7.0 compatible)
 
 ## 1. Clone the repository

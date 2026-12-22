@@ -8,7 +8,15 @@
   },
   "scripts": {
     "build": "tsc",
-    "start": "NODE_ENV=development ts-node-dev ./src/index.ts"
+    "start": "NODE_ENV=development ts-node-dev ./src/index.ts",
+    "process-subscriptions": "node ./build/jobs/processSubscriptions.js",
+    "subscriptions:preview": "tsc && node ./build/jobs/processSubscriptions.js --simulate",
+    "subscriptions:run": "tsc && node ./build/jobs/processSubscriptions.js",
+    "subscriptions:start": "tsc && node ./build/jobs/processSubscriptions.js --start",
+    "test:jobs": "tsc && node --test test/jobs/*.test.js"
+  },
+  "engines": {
+    "node": ">=22.12.0"
   },
   "dependencies": {
     "axios": "^1.7.9",
@@ -19,7 +27,8 @@
     "express": "^4.21.2",
     "express-session": "^1.18.1",
     "mongodb": "^6.12.0",
-    "morgan": "^1.10.0"
+    "morgan": "^1.10.0",
+    "pi-backend": "file:./vendor/pi-backend-1.0.0-912658a.tgz"
   },
   "devDependencies": {
     "@types/cookie-parser": "^1.4.8",

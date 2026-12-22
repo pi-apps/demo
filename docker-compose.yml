@@ -26,8 +26,17 @@ services:
 
   backend:
     build: ./backend
+    # Lets the subscription job finish a batch it is sending when the container stops. Keep it longer than
+    # kill_timeout in backend/docker/processes.config.js (240 s), which explains the numbers.
+    stop_grace_period: 250s
     ports:
       - "8000:8000"
+    volumes:
+      # PI_MERCHANT_SECRET and PI_SUBSCRIPTION_SERVICE_ID for the subscription job, in
+      # backend/.subscriptions/settings.env: backend/docker/processes.config.js passes them to the job
+      # only (see doc/subscription-processing.md). Docker creates the folder empty if it's missing, and the app then
+      # starts without the job.
+      - ./backend/.subscriptions:/usr/src/app/.subscriptions:ro
     environment:
       NODE_ENV: ${ENVIRONMENT}
       SESSION_SECRET: ${SESSION_SECRET}
@@ -38,6 +47,10 @@ services:
       MONGODB_USERNAME: ${MONGODB_USERNAME}
       MONGODB_PASSWORD: ${MONGODB_PASSWORD}
       FRONTEND_URL: ${FRONTEND_URL}
+      SUBSCRIPTION_PROCESS_EVERY_MINUTES: ${SUBSCRIPTION_PROCESS_EVERY_MINUTES:-}
+      SUBSCRIPTION_PROCESS_BATCH_SIZE: ${SUBSCRIPTION_PROCESS_BATCH_SIZE:-}
+      # Previews only until you set SUBSCRIPTION_PROCESS_MODE=submit (see doc/subscription-processing.md).
+      SUBSCRIPTION_PROCESS_MODE: ${SUBSCRIPTION_PROCESS_MODE:-simulate}
 
   mongo:
     image: mongo:7.0

@@ -8,7 +8,7 @@ An Express API server with MongoDB for storing user data and session details.
 
 ### 1. Install dependencies
 
-Requires Node.js (v18 LTS or v20 LTS recommended) and `yarn`.
+Requires Node.js 22.12 or later and `yarn`.
 
 ```sh
 yarn install

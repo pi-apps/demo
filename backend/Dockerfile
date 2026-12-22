@@ -1,4 +1,6 @@
-FROM node:20-alpine
+# pi-backend 1.x needs Node.js 22.12 or later. `yarn install` below refuses an older Node (see "engines" in
+# package.json), so an old cached node:22 image fails the build instead of the app failing at startup.
+FROM node:22-alpine
 
 # Create app directory
 WORKDIR /usr/src/app
@@ -8,6 +10,8 @@ WORKDIR /usr/src/app
 # where available (npm@5+)
 COPY package.json ./
 COPY yarn.lock ./
+# pi-backend 1.0.0 isn't on npm yet: package.json installs it from this file (see doc/subscription-processing.md).
+COPY vendor/pi-backend-1.0.0-912658a.tgz ./vendor/
 
 # When building for production, use the lockfile as-is:
 RUN yarn install --frozen-lockfile
