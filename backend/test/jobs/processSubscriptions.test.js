@@ -484,6 +484,16 @@ describe("processSubscriptions: several services", { concurrency: true }, () => 
       assert.equal(r.count("FAKE"), 0);
     });
   }
+
+  // Each entry gets its own recovery calls, so a repeated service would pay for the same failures again.
+  for (const value of ["7,7", "7,007"]) {
+    it(`refuses PI_SUBSCRIPTION_SERVICE_ID="${value}", which lists one service twice`, async () => {
+      const r = await job({}, { env: { PI_SUBSCRIPTION_SERVICE_ID: value, FAKE_TOTAL: "20", FAKE_EVERY_DUE: "1", FAKE_BAD: "[0]" } });
+      assert.equal(r.code, 1);
+      assert.match(r.out, /PI_SUBSCRIPTION_SERVICE_ID lists the same service more than once/);
+      assert.equal(r.count("FAKE"), 0);
+    });
+  }
 });
 
 describe("processSubscriptions: modes and settings", { concurrency: true }, () => {

@@ -111,6 +111,10 @@ export function readSettings(sources: Record<string, string>, simulate = false):
   if (!ids.every((id) => SERVICE_ID_PATTERN.test(id))) {
     throw new Error("PI_SUBSCRIPTION_SERVICE_ID must be a whole number, or several separated by commas.");
   }
+  // The SDK reads 7 and 007 as the same service, and each entry gets its own recovery calls.
+  if (new Set(ids.map((id) => BigInt(id))).size < ids.length) {
+    throw new Error("PI_SUBSCRIPTION_SERVICE_ID lists the same service more than once.");
+  }
 
   // pi-backend takes a limit up to 2^32 - 1 (much smaller batches already hit a transaction's resource limits).
   const batchSize = wholeNumber(

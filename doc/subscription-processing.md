@@ -43,7 +43,7 @@ there's no separate build step. On a server, schedule the job instead (see [Sche
 | Variable | Required | Description |
 | --- | --- | --- |
 | `PI_MERCHANT_SECRET` | yes | Secret seed (starts with `S`) of the wallet that owns the services. |
-| `PI_SUBSCRIPTION_SERVICE_ID` | yes | Your service's id on the Subscription contract, or several separated by commas (`12,34`). All must belong to the `PI_MERCHANT_SECRET` wallet. A new service isn't picked up until you add it here. |
+| `PI_SUBSCRIPTION_SERVICE_ID` | yes | Your service's id on the Subscription contract, or several separated by commas (`12,34`). All must belong to the `PI_MERCHANT_SECRET` wallet. The job refuses a list that repeats a service. A new service isn't picked up until you add it here. |
 | `SUBSCRIPTION_PROCESS_EVERY_MINUTES` | no | Minutes to wait after a run, for `--start` (`yarn subscriptions:start` and the Docker deployment): a whole number from 1 to 35791 (about 24 days). Default `60`. |
 | `SUBSCRIPTION_PROCESS_BATCH_SIZE` | no | Subscriptions per transaction. Default `20`. See [Accepted limits](#accepted-limits-and-what-to-do-about-them) for when to lower it. |
 | `SUBSCRIPTION_PROCESS_MODE` | no | `submit` (default) sends transactions. `simulate` only previews each batch and spends nothing. `yarn subscriptions:preview` does the same for one run. The Docker deployment defaults to `simulate`: set `submit` there to start collecting. |
