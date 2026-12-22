@@ -23,8 +23,8 @@ Read [`doc/deployment.md`](./doc/deployment.md) to learn how to deploy this app 
 
 ## Subscription processing
 
-The backend includes a job that collects subscription renewals with your own service id and merchant wallet.
-Put your merchant secret seed and service id in `backend/.subscriptions/settings.env`, check the results of
+The backend includes a job that collects subscription renewals with your own service ids and merchant wallet.
+Put your merchant secret seed and service ids in `backend/.subscriptions/settings.env`, check the results of
 `yarn subscriptions:preview` from `backend/`, then run `yarn subscriptions:start`.
 See [`doc/subscription-processing.md`](./doc/subscription-processing.md) for what it does, its settings and how to
 schedule it.

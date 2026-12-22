@@ -426,6 +426,66 @@ describe("processSubscriptions: splitting a batch that failed on chain", { concu
   });
 });
 
+describe("processSubscriptions: several services", { concurrency: true }, () => {
+  const env = { PI_SUBSCRIPTION_SERVICE_ID: "7, 8" };
+
+  it("runs each service in the order given, one after the other", async () => {
+    const r = await job({}, { env });
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(r.out.match(/FAKE submit \d+|(?<=FAKE submit .*)service \d+|Done in/g), [
+      ...["FAKE submit 0", "service 7", "FAKE submit 20", "service 7", "Done in"],
+      ...["FAKE submit 0", "service 8", "FAKE submit 20", "service 8", "Done in"],
+    ]);
+  });
+
+  // invalid_service_id: an id over the contract's u64 range, which only the SDK checks.
+  for (const failure of ["simulation_failed", "invalid_service_id"]) {
+    it(`still runs the next service, and keeps the schedule, when one fails with ${failure}`, async () => {
+      const r = await job({}, {
+        args: ["--start"],
+        env: { ...env, FAKE_COUNT_STEPS: JSON.stringify([failure, "ok"]) },
+        stopWhen: "RUN FAILED",
+      });
+      assert.match(r.out, new RegExp(`Service 7 FAILED: ${failure}`));
+      assert.equal(r.count("(limit 20) service 7"), 0);
+      assert.equal(r.count("(limit 20) service 8"), 2);
+      assert.match(r.out, /RUN FAILED: .* Next run in 60 minute\(s\)\./);
+      // Still running, waiting for the next run, when stopped (SIGTERM then exits with 143).
+      assert.equal(r.code, 143, r.out);
+    });
+  }
+
+  it("still runs the next service, and exits 1, when a batch of the first one fails", async () => {
+    // The fake shares its steps between services: only service 7's submission at offset 0 fails.
+    const r = await job({ 0: ["simulation_failed", "ok"] }, { env });
+    assert.equal(r.code, 1, r.out);
+    assert.equal(r.count("(limit 20) service 8"), 2);
+  });
+
+  it("sends nothing for the services left after a transaction that may have landed", async () => {
+    const r = await job({ 0: ["transaction_not_confirmed:TIMEOUT"] }, { env: { PI_SUBSCRIPTION_SERVICE_ID: "7,8,9" } });
+    assert.equal(r.code, 1, r.out);
+    assert.equal(r.count("FAKE submit"), 1);
+    assert.doesNotMatch(r.out, /FAKE .* service [89]/);
+    assert.match(r.out, /Left for the next run: service\(s\) 8, 9\./);
+  });
+
+  it("gives each service its own recovery calls", async () => {
+    const r = await job({}, { env: { ...env, FAKE_TOTAL: "100", FAKE_EVERY_DUE: "1", FAKE_BAD: "[7, 27]" } });
+    assert.equal(r.code, 1, r.out);
+    assert.equal(r.count("15 submit call(s), 10 of 10 recovery call(s) used"), 2);
+  });
+
+  for (const value of ["7,abc", "7,,8", "7,", "7 8"]) {
+    it(`refuses PI_SUBSCRIPTION_SERVICE_ID="${value}" before calling anything`, async () => {
+      const r = await job({}, { env: { PI_SUBSCRIPTION_SERVICE_ID: value } });
+      assert.equal(r.code, 1);
+      assert.match(r.out, /PI_SUBSCRIPTION_SERVICE_ID must be a whole number, or several separated by commas/);
+      assert.equal(r.count("FAKE"), 0);
+    });
+  }
+});
+
 describe("processSubscriptions: modes and settings", { concurrency: true }, () => {
   it("--simulate counts the subscriptions, previews every batch once, and sends nothing", async () => {
     const r = await job({}, { args: ["--simulate"] });
@@ -499,18 +559,17 @@ describe("processSubscriptions: modes and settings", { concurrency: true }, () =
     }
   });
 
-  for (const code of ["invalid_merchant_secret", "invalid_service_id"]) {
-    it(`exits a scheduled job when the SDK reports ${code}`, async () => {
-      const r = await job({}, {
-        args: ["--start"],
-        env: { FAKE_COUNT_STEPS: JSON.stringify([code]) },
-        stopWhen: "RUN FAILED",
-      });
-      assert.equal(r.code, 1, r.out);
-      assert.match(r.out, new RegExp(`FAILED: ${code}`));
-      assert.doesNotMatch(r.out, /Next run in/);
+  it("exits a scheduled job when the SDK reports invalid_merchant_secret", async () => {
+    const r = await job({}, {
+      args: ["--start"],
+      env: { PI_SUBSCRIPTION_SERVICE_ID: "7,8", FAKE_COUNT_STEPS: JSON.stringify(["invalid_merchant_secret"]) },
+      stopWhen: "RUN FAILED",
     });
-  }
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /FAILED: invalid_merchant_secret/);
+    assert.doesNotMatch(r.out, /Next run in/);
+    assert.equal(r.count("FAKE count"), 1);
+  });
 
   for (const value of ["1e1", "0x14", "4294967296"]) {
     it(`refuses SUBSCRIPTION_PROCESS_EVERY_MINUTES / BATCH_SIZE written as ${value}`, async () => {
@@ -576,7 +635,7 @@ describe("processSubscriptions: modes and settings", { concurrency: true }, () =
       { 0: ["simulation_failed"] },
       { args: ["--start"], env: { SUBSCRIPTION_PROCESS_EVERY_MINUTES: "35791" }, stopWhen: "RUN FAILED" },
     );
-    assert.match(r.out, /RUN FAILED: some batches failed \(see above\)\. Next run in 35791 minute\(s\)\./);
+    assert.match(r.out, /RUN FAILED: some services or batches failed \(see above\)\. Next run in 35791 minute\(s\)\./);
     // Still running, waiting for the next run, when stopped (SIGTERM then exits with 143).
     assert.equal(r.code, 143, r.out);
   });
@@ -781,6 +840,12 @@ describe("Docker: docker/processes.config.js", () => {
     assert.equal(job.env.SUBSCRIPTION_PROCESS_MODE, "simulate");
     const api = list.find((app) => app.name === "demoapp-backend");
     assert.ok(!JSON.stringify(api).includes(SECRET), "the API workers' app gets no secret");
+  });
+
+  it("passes several service ids to one job", () => {
+    const list = apps({}, fileWith(SECRET, "42, 43"));
+    assert.equal(list.length, 2);
+    assert.equal(jobOf(list).env.PI_SUBSCRIPTION_SERVICE_ID, "42, 43");
   });
 
   it("prefers the environment over the mounted file, even a blank value, as the job does", () => {

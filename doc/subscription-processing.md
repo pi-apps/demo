@@ -6,13 +6,13 @@ every payment that is due, at least once per billing period.
 
 The backend has a job for this: [`backend/src/jobs/processSubscriptions.ts`](../backend/src/jobs/processSubscriptions.ts).
 It uses `SmartContract.Subscription.process` from the [`pi-backend`](https://github.com/pi-apps/pi-nodejs)
-SDK (1.x) to sign each call with the merchant's secret seed on the server, and pages through the
+SDK (1.x) to sign each call with the merchant's secret seed on the server, and pages through each
 service's subscriptions one batch per transaction. Nothing goes through the Pi Browser, so it can run
 unattended.
 
 > Subscriptions are available on Pi Testnet only for now. The job needs Node.js 22.12 or later. **One job covers
-> one service**: to collect renewals for several services, run one job per service (each with its own wallet, see
-> [Your own server](#your-own-server)).
+> one merchant wallet**, and any number of that wallet's services. Services owned by another wallet need a job of
+> their own (see [Your own server](#your-own-server)).
 
 ## Quick start
 
@@ -34,7 +34,7 @@ From the repository root the same permissions are `chmod 700 backend/.subscripti
 `chmod 600 backend/.subscriptions/settings.env`. The job neither sets nor checks permission modes: setting them is
 up to you.
 
-`yarn subscriptions:preview` also verifies the settings: it fails (`NotServiceOwner`) if the wallet doesn't own the
+`yarn subscriptions:preview` also verifies the settings: it fails (`NotServiceOwner`) if the wallet doesn't own a
 service. `yarn subscriptions:run` runs the job once and exits. Each of these commands builds the code first, so
 there's no separate build step. On a server, schedule the job instead (see [Schedule it](#schedule-it)).
 
@@ -42,8 +42,8 @@ there's no separate build step. On a server, schedule the job instead (see [Sche
 
 | Variable | Required | Description |
 | --- | --- | --- |
-| `PI_MERCHANT_SECRET` | yes | Secret seed (starts with `S`) of the wallet that owns the service. |
-| `PI_SUBSCRIPTION_SERVICE_ID` | yes | Your service's id on the Subscription contract. |
+| `PI_MERCHANT_SECRET` | yes | Secret seed (starts with `S`) of the wallet that owns the services. |
+| `PI_SUBSCRIPTION_SERVICE_ID` | yes | Your service's id on the Subscription contract, or several separated by commas (`12,34`). All must belong to the `PI_MERCHANT_SECRET` wallet. A new service isn't picked up until you add it here. |
 | `SUBSCRIPTION_PROCESS_EVERY_MINUTES` | no | Minutes to wait after a run, for `--start` (`yarn subscriptions:start` and the Docker deployment): a whole number from 1 to 35791 (about 24 days). Default `60`. |
 | `SUBSCRIPTION_PROCESS_BATCH_SIZE` | no | Subscriptions per transaction. Default `20`. See [Accepted limits](#accepted-limits-and-what-to-do-about-them) for when to lower it. |
 | `SUBSCRIPTION_PROCESS_MODE` | no | `submit` (default) sends transactions. `simulate` only previews each batch and spends nothing. `yarn subscriptions:preview` does the same for one run. The Docker deployment defaults to `simulate`: set `submit` there to start collecting. |
@@ -73,7 +73,8 @@ its place can't hold up the API's startup.
 
 ## What the job does
 
-Each run:
+Each run goes through the services in the order given, one at a time (they share the wallet, see
+[Your own server](#your-own-server)). For each one it:
 
 1. counts the service's subscriptions with a free simulation (`limit` 0);
 2. pages through them in batches of `SUBSCRIPTION_PROCESS_BATCH_SIZE`, previewing each batch for free;
@@ -86,7 +87,7 @@ mitigates [pi-nodejs#45](https://github.com/pi-apps/pi-nodejs/issues/45). The jo
 batches instead of retrying them, so the two don't stack (see the
 [SDK's recovery guidance](https://github.com/pi-apps/pi-nodejs#subscription-processing-server-side)).
 
-The output has one line per batch, then a summary:
+For each service, the output has one line per batch, then a summary:
 
 ```text
 [...] [process-subscriptions] Processing service <id> (mode submit, batch size 20)
@@ -105,7 +106,7 @@ When the guard couldn't widen a transaction, or widened it only partly, the line
 
 Each range shows the requested offsets; the final batch can contain fewer subscriptions. The summary uses the
 latest subscription count, which can change while the job is paging through the service. The job exits with
-status `0` when every batch ran and `1` otherwise.
+status `0` when every batch of every service ran and `1` otherwise.
 
 **Known issue: a subscriber just above the minimum balance.** Pi's RPC currently simulates with a higher minimum
 account balance (1 Pi for an account without subentries) than the network enforces (0.98 Pi). If a subscriber's
@@ -124,47 +125,51 @@ the job splits the batch as below.
 | `fee_too_high` (the SDK refused before sending) | Splits a range of several subscriptions the same way, within the recovery budget: each part gets the same fee check. A single subscription that is still refused is reported as unsent. The guard is never turned off to force a send. |
 | `rpc_error` during the job's own preview | Waits 5 seconds and previews once more, even with no recovery calls left. |
 | `transaction_rejected`, or `rpc_error` from the call that submits | If a recovery call is left, waits 5 seconds and tries once more, starting with a fresh preview. Otherwise the range is deferred. |
-| `transaction_not_confirmed`, or `unexpected_response` with a txid | The transaction may have landed. Logs the txid and range, fails the run and stops all further sends for this run, including pending split parts. |
+| `transaction_not_confirmed`, or `unexpected_response` with a txid | The transaction may have landed. Logs the txid and range, fails the run and stops all further sends for this run, including pending split parts and the services not reached yet. |
 | Anything else (for example the contract refusing the call in simulation) | Moves on to the next batch. |
 
 Each range is tried at most twice per run.
+
+A service that fails doesn't keep the services after it from running. That includes one that can't be processed at
+all, such as a wrong id or a service the wallet doesn't own: the job logs `Service <id> FAILED` and moves on. Only an
+unknown outcome (below) ends the run for every service, because they all send from the same wallet.
 
 **Unknown outcomes.** After a transaction whose outcome is unknown, the next scheduled run can preview normally: the
 contract checks each renewal again when the transaction executes, and a charge that landed has already moved the
 subscription's due date. Keep the logged txid to check settlement and fees. A later billing period can legitimately
 be due by then. No manual pause or database reconciliation is needed for this demo.
 
-### Recovery budget: ten extra calls per run
+### Recovery budget: ten extra calls per service
 
-Each top-level batch gets **one submit-mode SDK call of its own**. The run shares **ten extra submit-mode calls**
-across all its batches, for split parts and repeat submissions. Immediately before calling the SDK in submit mode,
-the job takes one extra if this top-level batch has already made a submit-mode call. Every split part, including
-subscriptions added during a split, belongs to its original top-level batch. A submit-mode call counts even if the
-SDK refuses to send. Count queries, previews and their retries cost no calls.
+Each top-level batch gets **one submit-mode SDK call of its own**. In each run, a service shares **ten extra
+submit-mode calls** across all its batches, for split parts and repeat submissions. Immediately before calling the SDK
+in submit mode, the job takes one extra if this top-level batch has already made a submit-mode call. Every split part,
+including subscriptions added during a split, belongs to its original top-level batch. A submit-mode call counts even
+if the SDK refuses to send. Count queries, previews and their retries cost no calls.
 
 With no extras left, the job still previews (and retries a preview once) and still makes the first submit-mode
 call of every top-level batch that hasn't submitted yet. It doesn't split or repeat anything more: those ranges are
 reported as deferred, and the run fails. It keeps paging. An unknown outcome still stops the whole run.
 
-So a run makes at most (top-level batches visited) + 10 submit-mode calls: with 100 subscriptions and a batch size
-of 20, at most 15. A subscription count that grows into a new top-level batch gives that batch its own first call;
-new subscriptions inside an existing split share the recovery budget.
+So a service makes at most (top-level batches visited) + 10 submit-mode calls per run: with 100 subscriptions and a
+batch size of 20, at most 15. A subscription count that grows into a new top-level batch gives that batch its own
+first call; new subscriptions inside an existing split share the recovery budget.
 
 ### Accepted limits and what to do about them
 
-- **Later batches can stay blocked.** Every run starts at offset 0 with ten fresh extras. If two early batches each
-  use five extras every run, a third failing batch never gets recovery, and healthy subscribers in it can miss their
-  renewal. Once a transaction for them finally succeeds, the contract skips the charge and turns auto-renew off for
-  any subscription that is already a full billing period late.
+- **Later batches can stay blocked.** Every run starts each service at offset 0 with ten fresh extras. If two early
+  batches each use five extras every run, a third failing batch never gets recovery, and healthy subscribers in it can
+  miss their renewal. Once a transaction for them finally succeeds, the contract skips the charge and turns auto-renew
+  off for any subscription that is already a full billing period late.
 - **Watch the `RUN FAILED` lines** in the scheduled job's stderr. If the same ranges keep failing or losing
   recovery, lower `SUBSCRIPTION_PROCESS_BATCH_SIZE`. At `1`, every subscription gets its own first call, and a
   persistent on-chain failure costs one failed send per run instead of up to six. Healthy renewals then need
   separate transactions too, which can increase total fees and run time.
-- **Fees.** The merchant wallet pays every transaction fee, so keep it funded. With a batch size of 20, isolating
-  one persistent failure can cost five extra failed sends plus up to five successful sends for the other halves.
-  With the original failed send, that's up to six failures per run, or 144 over 24 hourly runs. The SDK's 1 Pi bound
-  applies to the guard's added fee per transaction; there is no daily spending cap. No subscriber is charged by a
-  failed transaction.
+- **Fees.** The merchant wallet pays every transaction fee, so keep it funded. With a batch size of 20, isolating one
+  persistent failure can cost five extra failed sends plus up to five successful sends for the other halves. With the
+  original failed send, that's up to six failures per run, or 144 over 24 hourly runs, for each service with such a
+  failure. The SDK's 1 Pi bound applies to the guard's added fee per transaction; there is no daily spending cap. No
+  subscriber is charged by a failed transaction.
 
 ### Stopping the job
 
@@ -181,8 +186,8 @@ for the job's final log line before starting it again.
 ## Schedule it
 
 **Pick an interval that fits your billing period.** The next run starts `SUBSCRIPTION_PROCESS_EVERY_MINUTES` after
-the previous one ends, so the interval plus the duration of a run must fit inside your service's billing period
-(with room for a failed run), or renewals are collected late.
+the previous one ends, so the interval plus the duration of a run must fit inside the shortest
+billing period among your services (with room for a failed run), or renewals are collected late.
 
 ### Docker deployment (built in)
 

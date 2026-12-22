@@ -6,7 +6,8 @@
 //
 //   Setting                               Default        What it does
 //   PI_MERCHANT_SECRET                    (required)     secret seed (S...) of the wallet that owns the service
-//   PI_SUBSCRIPTION_SERVICE_ID            (required)     the service's id on the Subscription contract
+//   PI_SUBSCRIPTION_SERVICE_ID            (required)     the service's id on the Subscription contract, or several
+//                                                        separated by commas (all owned by that wallet)
 //   SUBSCRIPTION_PROCESS_EVERY_MINUTES    60             minutes between runs (`yarn subscriptions:start`, and Docker)
 //   SUBSCRIPTION_PROCESS_BATCH_SIZE       20             subscriptions per transaction
 //   SUBSCRIPTION_PROCESS_MODE             submit         "submit" sends transactions, "simulate" only previews
@@ -75,6 +76,7 @@ export const MAX_EVERY_MINUTES = 35791;
 
 export type Mode = "submit" | "simulate";
 
+// What processing one service needs.
 export type Settings = {
   merchantSecret: string;
   serviceId: string;
@@ -85,15 +87,16 @@ export type Settings = {
 // One setting, trimmed, or "" when it isn't set anywhere.
 const setting = (sources: Record<string, string>, name: string) => (sources[name] || "").trim();
 
-// The settings every run needs. `simulate` (the --simulate flag) wins over SUBSCRIPTION_PROCESS_MODE.
-export function readSettings(sources: Record<string, string>, simulate = false): Settings {
+// The settings every run needs, one entry per service in the order given. `simulate` (the --simulate flag) wins over
+// SUBSCRIPTION_PROCESS_MODE.
+export function readSettings(sources: Record<string, string>, simulate = false): Settings[] {
   const env = (name: string) => setting(sources, name);
   const merchantSecret = env("PI_MERCHANT_SECRET");
-  const serviceId = env("PI_SUBSCRIPTION_SERVICE_ID");
+  const serviceIds = env("PI_SUBSCRIPTION_SERVICE_ID");
 
   const missing: string[] = [];
   if (!merchantSecret) missing.push("PI_MERCHANT_SECRET");
-  if (!serviceId) missing.push("PI_SUBSCRIPTION_SERVICE_ID");
+  if (!serviceIds) missing.push("PI_SUBSCRIPTION_SERVICE_ID");
   if (missing.length > 0) {
     throw new Error(
       `Missing ${missing.join(" and ")}. Set them in backend/.subscriptions/settings.env ` +
@@ -104,8 +107,9 @@ export function readSettings(sources: Record<string, string>, simulate = false):
   if (!SEED_PATTERN.test(merchantSecret)) {
     throw new Error("PI_MERCHANT_SECRET must be a secret seed: 56 characters starting with S.");
   }
-  if (!SERVICE_ID_PATTERN.test(serviceId)) {
-    throw new Error("PI_SUBSCRIPTION_SERVICE_ID must be a whole number.");
+  const ids = serviceIds.split(",").map((id) => id.trim());
+  if (!ids.every((id) => SERVICE_ID_PATTERN.test(id))) {
+    throw new Error("PI_SUBSCRIPTION_SERVICE_ID must be a whole number, or several separated by commas.");
   }
 
   // pi-backend takes a limit up to 2^32 - 1 (much smaller batches already hit a transaction's resource limits).
@@ -121,7 +125,7 @@ export function readSettings(sources: Record<string, string>, simulate = false):
     throw new Error('SUBSCRIPTION_PROCESS_MODE must be "submit" or "simulate".');
   }
 
-  return { merchantSecret, serviceId, batchSize, mode };
+  return ids.map((serviceId) => ({ merchantSecret, serviceId, batchSize, mode }));
 }
 
 // The interval for a job that keeps running (--start), in minutes: SUBSCRIPTION_PROCESS_EVERY_MINUTES. Only read

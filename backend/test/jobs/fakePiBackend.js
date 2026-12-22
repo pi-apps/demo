@@ -18,7 +18,8 @@
 // FAKE_TOTAL is the service's subscription count. After FAKE_TOTAL_LATER_AFTER_CALLS calls (default 1),
 // FAKE_TOTAL_LATER, if set, becomes the subscription count (a subscription added or removed during the run).
 // FAKE_DELAY_MS makes every call take that long (after its FAKE line), like a real network request.
-// Every call is printed as a "FAKE" line, so tests can count them. Each submission also prints its options.
+// Every call is printed as a "FAKE" line ending with its service id, so tests can count them. Each submission also
+// prints its options. The scripted steps are shared by all services.
 const Module = require("module");
 
 class PiSubscriptionError extends Error {
@@ -88,10 +89,10 @@ const fake = {
   PiSubscriptionError,
   SmartContract: {
     Subscription: {
-      async process(_secret, _serviceId, offset, limit, options = {}) {
+      async process(_secret, serviceId, offset, limit, options = {}) {
         if (options.mode === "simulate" && limit === 0) {
           const step = countSteps[counts++] ?? "ok";
-          console.log(`FAKE count ${step}`);
+          console.log(`FAKE count ${step} service ${serviceId}`);
           await delay();
           if (step !== "ok") fail(step, offset, counts, true);
           return batch(offset, limit, total());
@@ -99,7 +100,7 @@ const fake = {
         if (options.mode === "simulate") {
           const at = (previewsAt[offset] = (previewsAt[offset] ?? 0) + 1);
           const step = previewSteps[previews++] ?? previewStepsAt[offset]?.[at - 1] ?? "ok";
-          console.log(`FAKE simulate ${offset} ${step}`);
+          console.log(`FAKE simulate ${offset} ${step} service ${serviceId}`);
           await delay();
           if (step !== "ok") fail(step, offset, previews, true);
           return batch(offset, limit, total());
@@ -109,7 +110,7 @@ const fake = {
         let step = steps[offset] ? steps[offset][attempt - 1] : "ok";
         if (step === "ok" && within(refused, offset, limit, count) > 0) step = REFUSED_STEP;
         else if (step === "ok" && badIn(offset, limit, count) > 0) step = BAD_STEP;
-        console.log(`FAKE submit ${offset} ${step} (limit ${limit})`);
+        console.log(`FAKE submit ${offset} ${step} (limit ${limit}) service ${serviceId}`);
         console.log(`FAKE options ${JSON.stringify(options)}`);
         await delay();
         if (step === undefined) throw new Error(`no step scripted for offset ${offset}, attempt ${attempt}`);

@@ -1,6 +1,6 @@
-// Collects due subscription renewals for one service on Pi's Subscription contract.
+// Collects due subscription renewals for one or more services on Pi's Subscription contract.
 //
-// Renewals don't happen on their own: the merchant (the wallet that owns the service) has to call the
+// Renewals don't happen on their own: the merchant (the wallet that owns the services) has to call the
 // contract's `process` at least once per billing period. This script does that from the server with
 // pi-backend's SmartContract.Subscription.process, one batch of subscriptions per transaction.
 // See README.md in this folder, and doc/subscription-processing.md for the details.
@@ -74,7 +74,7 @@ async function exitIfStopRequested() {
 const BATCH_ATTEMPTS = 2;
 const RETRY_DELAY_MS = 5000;
 
-// Recovery calls a run can make on top of each top-level batch's own first submission (see run).
+// Recovery calls a run can make per service, on top of each top-level batch's own first submission (see run).
 export const RECOVERY_CALLS = 10;
 
 // Where a failure came from: the job's own free preview, or the call that submits (pi-backend simulates again, then
@@ -123,11 +123,13 @@ function onFailure({ phase, cause }: BatchError): "stop" | "split" | "refused" |
   }
 }
 
+type Outcome = "ok" | "failed" | "stop";
+
 // One top-level batch: every part of a split, and every addition run inside one, belongs to the batch it came from.
 type Batch = { submitted: boolean };
 
-// What the run has done so far: the counts of every range that ran, the service's latest subscription count, the
-// submit-mode calls made and the recovery calls left, and the ranges and offsets to report.
+// What the run has done so far for one service: the counts of every range that ran, the latest subscription count,
+// the submit-mode calls made and the recovery calls left, and the ranges and offsets to report.
 type RunState = Totals & {
   total: number;
   calls: number;
@@ -137,12 +139,14 @@ type RunState = Totals & {
   deferred: string[];
 };
 
-// Calls to the SDK in submit mode are bounded: each top-level batch gets one of its own, and the run shares
+// Runs one service. Returns "failed" if any batch failed or was deferred, or "stop" when a transaction may have landed.
+//
+// Calls to the SDK in submit mode are bounded: each top-level batch gets one of its own, and the service shares
 // RECOVERY_CALLS more across all its batches, for repeat submissions and split parts. Count queries and previews
 // (and their retries) are free. With no recovery call left, the job still previews and makes each new top-level
 // batch's first submission, but splits and repeats nothing more: those ranges are reported as deferred and the run
-// fails. So a run makes at most (top-level batches visited) + RECOVERY_CALLS submit-mode calls.
-async function run(settings: Settings): Promise<boolean> {
+// fails. So a service makes at most (top-level batches visited) + RECOVERY_CALLS submit-mode calls per run.
+async function run(settings: Settings): Promise<Outcome> {
   const { serviceId, batchSize, mode } = settings;
   const started = Date.now();
   log(`Processing service ${serviceId} (mode ${mode}, batch size ${batchSize})`);
@@ -152,7 +156,7 @@ async function run(settings: Settings): Promise<boolean> {
   const total = await countSubscriptions(settings);
   if (total === 0) {
     log("The service has no subscriptions. Nothing to do.");
-    return true;
+    return "ok";
   }
 
   const state: RunState = {
@@ -167,6 +171,7 @@ async function run(settings: Settings): Promise<boolean> {
     deferred: [],
   };
   let failedBatches = 0;
+  let result: Outcome = "ok";
 
   // Each batch reports the service's current total, so a subscription added during the run is still reached, as a
   // top-level batch of its own when it falls past the ranges already done. (One removed during the run can shift a
@@ -175,6 +180,7 @@ async function run(settings: Settings): Promise<boolean> {
     const outcome = await runBatch(settings, state, { submitted: false }, offset, batchSize);
     if (outcome === "ok") continue;
     failedBatches += 1;
+    result = outcome;
     if (outcome === "stop") break;
   }
 
@@ -199,7 +205,33 @@ async function run(settings: Settings): Promise<boolean> {
       `of ${state.total} subscription(s); ${failedBatches} batch(es) failed` +
       `${notes.length ? `, including ${notes.join("; ")}` : ""}.${calls}`,
   );
-  return failedBatches === 0;
+  return result;
+}
+
+// Runs every service, one after the other: they share the merchant wallet, so transactions sent at the same time would
+// use the same sequence number. A service that fails doesn't keep the others from running, but a transaction that may
+// have landed stops all further sends, for every service.
+async function runAll(services: Settings[]): Promise<boolean> {
+  let ok = true;
+  for (let i = 0; i < services.length; i += 1) {
+    const { serviceId } = services[i];
+    try {
+      const outcome = await run(services[i]);
+      if (outcome === "ok") continue;
+      ok = false;
+      if (outcome === "stop") {
+        const left = services.slice(i + 1).map((service) => service.serviceId);
+        if (left.length) log(`Left for the next run: service(s) ${left.join(", ")}.`);
+        break;
+      }
+    } catch (err) {
+      // Every service uses the same seed. The SDK checks it before making any RPC calls.
+      if (err instanceof PiSubscriptionError && err.code === "invalid_merchant_secret") throw err;
+      logError(`Service ${serviceId} FAILED: ${describeError(err)}`);
+      ok = false;
+    }
+  }
+  return ok;
 }
 
 // Runs the subscriptions [offset, offset + limit) of a top-level batch and adds what they did to state. Tries them
@@ -217,7 +249,7 @@ async function runBatch(
   batch: Batch,
   offset: number,
   limit: number,
-): Promise<"ok" | "failed" | "stop"> {
+): Promise<Outcome> {
   const range = `[${offset}, ${offset + limit})`;
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -341,7 +373,7 @@ function simulate({ merchantSecret, serviceId }: Settings, offset: number, limit
 }
 
 // The service's subscription count. It sends nothing, so after a failed RPC request it's simply tried once more.
-// Any other failure (e.g. a wrong service id, or a wallet that doesn't own it) concerns every batch: the run fails.
+// Any other failure (e.g. a wrong service id, or a wallet that doesn't own it) concerns every batch of the service.
 async function countSubscriptions(settings: Settings): Promise<number> {
   try {
     return (await simulate(settings, 0, 0)).total;
@@ -452,23 +484,16 @@ async function main(): Promise<number> {
   });
   // Bad flags or settings stop the job right away, even when it's meant to keep running.
   const sources = readSettingSources();
-  const settings = readSettings(sources, values.simulate);
-  if (!values.start) return (await run(settings)) ? 0 : 1;
+  const services = readSettings(sources, values.simulate);
+  if (!values.start) return (await runAll(services)) ? 0 : 1;
   const everyMinutes = readEveryMinutes(sources);
 
   // One run at a time: the next run starts `everyMinutes` after the previous one ends, so runs never overlap.
   // A run that fails is reported on stderr with a line of its own ("RUN FAILED"), for alerts on the logs.
   log(`Running every ${everyMinutes} minute(s). Press Ctrl-C to stop.`);
   for (;;) {
-    const next = `Next run in ${everyMinutes} minute(s).`;
-    try {
-      if (!(await run(settings))) logError(`RUN FAILED: some batches failed (see above). ${next}`);
-    } catch (err) {
-      // The SDK checks the seed checksum and validates the full u64 service ID before making any RPC calls.
-      if (err instanceof PiSubscriptionError && ["invalid_merchant_secret", "invalid_service_id"].includes(err.code)) {
-        throw err;
-      }
-      logError(`RUN FAILED: ${describeError(err)}. ${next}`);
+    if (!(await runAll(services))) {
+      logError(`RUN FAILED: some services or batches failed (see above). Next run in ${everyMinutes} minute(s).`);
     }
     await sleep(everyMinutes * 60 * 1000);
   }
