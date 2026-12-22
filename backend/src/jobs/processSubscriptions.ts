@@ -5,16 +5,14 @@
 // pi-backend's SmartContract.Subscription.process, one batch of subscriptions per transaction.
 // See README.md in this folder, and doc/subscription-processing.md for the details.
 //
-// Usage (from backend/):
-//   yarn subscriptions:setup      save your merchant secret and service id (once)
-//   yarn subscriptions:preview    run once as a preview: spends nothing
+// Usage (from backend/, after putting your merchant secret and service id in backend/.subscriptions/settings.env):
+//   yarn subscriptions:preview    run once as a preview: spends nothing (also checks the wallet owns the service)
 //   yarn subscriptions:run        run once
 //   yarn subscriptions:start      keep running, every SUBSCRIPTION_PROCESS_EVERY_MINUTES (default 60), until Ctrl-C
 //
 // Flags, if you run the built file directly (node build/jobs/processSubscriptions.js):
 //   --simulate      preview only
-//   --start         keep running at the configured interval
-//   --every <min>   keep running every <min> minutes
+//   --start         keep running, SUBSCRIPTION_PROCESS_EVERY_MINUTES after each run ends
 //
 // Settings: see subscriptionSettings.ts. Run once, it exits with status 0 when every batch ran, 1 otherwise,
 // so cron (or whatever runs it) can alert on failures.
@@ -33,6 +31,7 @@ function describeError(err: unknown): string {
     const parts = [`${err.code}: ${err.message}`];
     if (err.detail) parts.push(`detail ${err.detail}`);
     if (err.txid) parts.push(`txid ${err.txid}`);
+    if (err.guardFallback) parts.push(`guard ${err.guardFallback}`);
     return parts.join(" | ");
   }
   return err instanceof Error ? err.message : String(err);
@@ -70,44 +69,79 @@ async function exitIfStopRequested() {
   await exitAfterLogging(stopRequested.code);
 }
 
-// A batch that was refused or whose RPC request failed is tried this many times in total.
+// A range is tried at most this many times in total: once more after a preview's RPC error, or after a submission
+// the RPC server refused or whose RPC request failed (that one only while a recovery call is left, see below).
 const BATCH_ATTEMPTS = 2;
 const RETRY_DELAY_MS = 5000;
 
-// What to do when a batch fails, by whether its transaction could have landed:
-// - "stop": the transaction may have landed. The SDK's NOT_FOUND detail can also come from a failed send RPC
-//   request, and a lagging lookup can miss a transaction. Send nothing more this run.
-// - "split": the transaction was included and failed on chain, with or without pi-backend's own retry
-//   (firstAttempt). One subscription can make the whole call fail: Pi's RPC can simulate a charge as refused that
-//   the network then allows (or a subscriber tops up in between), and the transaction wasn't prepared for that
-//   write. Retrying the same range fails the same way, so the job runs each half instead, down to single
-//   subscriptions (see runBatch).
-// - "retry": the RPC server refused the transaction, or an RPC request failed before anything was sent. Neither
-//   depends on which subscriptions are in the batch, so splitting wouldn't help: try once more.
-// - "skip": anything else, such as the contract refusing the call in simulation: go on to the next batch. Also a
-//   refusal or RPC error that pi-backend already retried (firstAttempt is set): retrying here could pay two more
-//   fees. The next run collects the batch.
-function onFailure(err: unknown): "stop" | "split" | "retry" | "skip" {
-  if (!(err instanceof PiSubscriptionError)) return "skip";
-  switch (err.code) {
+// Recovery calls a run can make on top of each top-level batch's own first submission (see run).
+export const RECOVERY_CALLS = 10;
+
+// Where a failure came from: the job's own free preview, or the call that submits (pi-backend simulates again, then
+// signs and sends).
+type Phase = "preview" | "submit";
+
+// A range's failure and where it came from. (Plain objects: the backend compiles to ES5, where subclasses of Error
+// don't keep their prototype.)
+type BatchError = { kind: "batch error"; phase: Phase; cause: unknown };
+const batchError = (phase: Phase, cause: unknown): BatchError => ({ kind: "batch error", phase, cause });
+const isBatchError = (err: unknown): err is BatchError =>
+  typeof err === "object" && err !== null && (err as { kind?: unknown }).kind === "batch error";
+
+// Thrown for a submission this run has no recovery call left for: nothing was called.
+const DEFERRED = { kind: "deferred" };
+
+// What to do when a range fails:
+// - "stop": the transaction may have landed (transaction_not_confirmed, or unexpected_response with a txid). The
+//   SDK's NOT_FOUND detail can also come from a failed send RPC request, and a lagging lookup can miss a
+//   transaction. Send nothing more this run, including pending split parts.
+// - "split": the transaction was included and failed on chain (transaction_failed). One subscription can make the
+//   whole call fail, so retrying the same range fails the same way: run each half instead (see splitBatch).
+// - "refused": pi-backend refused to send (fee_too_high: the footprint guard's added fee is over its 1 Pi bound).
+//   A smaller range carries a smaller fee, so it is split the same way. The guard is never turned off to force it.
+// - "retry": an RPC error during the job's preview (always), or a submission the RPC server refused or whose RPC
+//   request failed (only while a recovery call is left). Neither depends on which subscriptions are in the range:
+//   wait, preview again, and try once more.
+// - "skip": anything else, such as the contract refusing the call in simulation: go on to the next range.
+function onFailure({ phase, cause }: BatchError): "stop" | "split" | "refused" | "retry" | "skip" {
+  if (!(cause instanceof PiSubscriptionError)) return "skip";
+  if (phase === "preview") return cause.code === "rpc_error" ? "retry" : "skip";
+  switch (cause.code) {
     case "transaction_not_confirmed":
       return "stop";
     case "unexpected_response":
-      return err.txid ? "stop" : "skip";
+      return cause.txid ? "stop" : "skip";
     case "transaction_failed":
       return "split";
+    case "fee_too_high":
+      return "refused";
     case "transaction_rejected":
     case "rpc_error":
-      return err.firstAttempt ? "skip" : "retry";
+      return "retry";
     default:
       return "skip";
   }
 }
 
-// What the run has done so far: the counts of every batch (or part of one) that ran, the service's latest
-// subscription count, and the offsets of single subscriptions that failed on chain on their own.
-type RunState = Totals & { total: number; failedAlone: number[] };
+// One top-level batch: every part of a split, and every addition run inside one, belongs to the batch it came from.
+type Batch = { submitted: boolean };
 
+// What the run has done so far: the counts of every range that ran, the service's latest subscription count, the
+// submit-mode calls made and the recovery calls left, and the ranges and offsets to report.
+type RunState = Totals & {
+  total: number;
+  calls: number;
+  extras: number;
+  failedAlone: number[];
+  refusedAlone: number[];
+  deferred: string[];
+};
+
+// Calls to the SDK in submit mode are bounded: each top-level batch gets one of its own, and the run shares
+// RECOVERY_CALLS more across all its batches, for repeat submissions and split parts. Count queries and previews
+// (and their retries) are free. With no recovery call left, the job still previews and makes each new top-level
+// batch's first submission, but splits and repeats nothing more: those ranges are reported as deferred and the run
+// fails. So a run makes at most (top-level batches visited) + RECOVERY_CALLS submit-mode calls.
 async function run(settings: Settings): Promise<boolean> {
   const { serviceId, batchSize, mode } = settings;
   const started = Date.now();
@@ -121,13 +155,24 @@ async function run(settings: Settings): Promise<boolean> {
     return true;
   }
 
-  const state: RunState = { charged: 0, failed: 0, skipped: 0, total, failedAlone: [] };
+  const state: RunState = {
+    charged: 0,
+    failed: 0,
+    skipped: 0,
+    total,
+    calls: 0,
+    extras: RECOVERY_CALLS,
+    failedAlone: [],
+    refusedAlone: [],
+    deferred: [],
+  };
   let failedBatches = 0;
 
-  // Each batch reports the service's current total, so a subscription added during the run is still reached.
-  // (One removed during the run can shift a subscription past the offset already done; the next run gets it.)
+  // Each batch reports the service's current total, so a subscription added during the run is still reached, as a
+  // top-level batch of its own when it falls past the ranges already done. (One removed during the run can shift a
+  // subscription past the offset already done; the next run gets it.)
   for (let offset = 0; offset < state.total; offset += batchSize) {
-    const outcome = await runBatch(settings, state, offset, batchSize);
+    const outcome = await runBatch(settings, state, { submitted: false }, offset, batchSize);
     if (outcome === "ok") continue;
     failedBatches += 1;
     if (outcome === "stop") break;
@@ -135,74 +180,94 @@ async function run(settings: Settings): Promise<boolean> {
 
   const verb = mode === "simulate" ? "would charge" : "charged";
   const seconds = ((Date.now() - started) / 1000).toFixed(1);
-  const alone = state.failedAlone.length
-    ? `, including ${state.failedAlone.length} subscription(s) that failed on chain on their own ` +
-      `(offset ${state.failedAlone.join(", ")})`
-    : "";
+  const notes: string[] = [];
+  if (state.failedAlone.length) {
+    notes.push(
+      `${state.failedAlone.length} subscription(s) that failed on chain on their own (offset ${state.failedAlone.join(", ")})`,
+    );
+  }
+  if (state.refusedAlone.length) {
+    notes.push(
+      `${state.refusedAlone.length} subscription(s) not sent: fee over the guard's bound (offset ${state.refusedAlone.join(", ")})`,
+    );
+  }
+  if (state.deferred.length) notes.push(`deferred, no recovery calls left: ${state.deferred.join(", ")}`);
+  const calls =
+    mode === "submit" ? ` ${state.calls} submit call(s), ${RECOVERY_CALLS - state.extras} of ${RECOVERY_CALLS} recovery call(s) used.` : "";
   log(
     `Done in ${seconds}s: ${verb} ${state.charged}, failed ${state.failed}, skipped ${state.skipped} ` +
-      `of ${state.total} subscription(s); ${failedBatches} batch(es) failed${alone}.`,
+      `of ${state.total} subscription(s); ${failedBatches} batch(es) failed` +
+      `${notes.length ? `, including ${notes.join("; ")}` : ""}.${calls}`,
   );
   return failedBatches === 0;
 }
 
-// Runs the subscriptions [offset, offset + limit) and adds what they did to state. Tries them once more when
-// that's safe, and splits them in two when their transaction failed on chain (see onFailure). Returns "failed"
-// if any part of the range failed, or "stop" when the run must end here.
+// Runs the subscriptions [offset, offset + limit) of a top-level batch and adds what they did to state. Tries them
+// once more when that's safe, and splits them in two when their transaction failed on chain or was refused for its
+// fee (see onFailure). Returns "failed" if any part of the range failed or was deferred, or "stop" when the run must
+// end here.
 //
 // Splitting goes down to single subscriptions: one that still fails on its own is logged and left for the next
-// run. Each part is simulated first, as usual, and sent only if something in it is due. With a stable count, one
-// subscription that keeps failing in a batch of n costs at most 2 * ceil(log2(n)) transactions more than the batch
-// itself (at most 11 in all for the default batch size of 20). If every subscription in that batch fails, it is
-// at most 2n - 1 transactions. pi-backend's own retry can add one fee per failed transaction. Subscriptions added
-// to the range during the split are run in parts of their own (see splitBatch).
+// run. Each part is previewed first, as usual, and submitted only if something in it is due. One subscription that
+// keeps failing in a batch of 20 takes at most 1 + 2 * ceil(log2(20)) = 11 submit-mode calls, within the recovery
+// budget when it is the run's only problem.
 async function runBatch(
   settings: Settings,
   state: RunState,
+  batch: Batch,
   offset: number,
   limit: number,
 ): Promise<"ok" | "failed" | "stop"> {
   const range = `[${offset}, ${offset + limit})`;
   for (let attempt = 1; ; attempt += 1) {
     try {
-      const result = await processBatch(settings, state, offset, limit, range);
+      const result = await processBatch(settings, state, batch, offset, limit, range);
       await exitIfStopRequested();
       add(state, result);
       state.total = result.total;
       return "ok";
     } catch (err) {
       if (shutdown) return shutdown;
-      log(`${range} FAILED: ${describeError(err)}`);
+      if (err === DEFERRED) return defer(state, range);
+      const failure = isBatchError(err) ? err : batchError("submit", err);
+      log(`${range} FAILED: ${describeError(failure.cause)}`);
       await exitIfStopRequested();
-      const next = onFailure(err);
+      const next = onFailure(failure);
       if (next === "stop") {
         log(
-          "Stopping this run: the transaction above may have landed (look up its txid if you need to know). " +
-            "The next run collects whatever is still due.",
+          `Stopping this run: the transaction for ${range} may have landed. Keep its txid to check settlement and ` +
+            "fees. The next run previews again and collects whatever is still due.",
         );
         return "stop";
       }
-      if (next === "split") return splitBatch(settings, state, offset, limit, range, err);
-      if (next === "skip" || attempt === BATCH_ATTEMPTS) {
-        if (next === "skip" && err instanceof PiSubscriptionError && err.firstAttempt) {
-          log(`${range} not retried here: pi-backend already retried it. The next run collects it.`);
-        }
-        return "failed";
+      if (next === "split" || next === "refused") {
+        return splitBatch(settings, state, batch, offset, limit, range, failure.cause, next);
       }
+      if (next === "skip" || attempt === BATCH_ATTEMPTS) return "failed";
+      if (failure.phase === "submit" && state.extras === 0) return defer(state, range);
       log(`${range} retrying in ${RETRY_DELAY_MS / 1000}s...`);
       await sleep(RETRY_DELAY_MS);
     }
   }
 }
 
-// After a range's transaction failed on chain: runs each half, or gives up on a single subscription.
+function defer(state: RunState, range: string): "failed" {
+  log(`${range} deferred: no recovery calls left this run. The next run collects it.`);
+  state.deferred.push(range);
+  return "failed";
+}
+
+// After a range's transaction failed on chain, or pi-backend refused it for its fee: runs each half, or gives up on
+// a single subscription.
 async function splitBatch(
   settings: Settings,
   state: RunState,
+  batch: Batch,
   offset: number,
   limit: number,
   range: string,
   err: unknown,
+  why: "split" | "refused",
 ): Promise<"failed" | "stop"> {
   // The SDK simulates again before sending. If the job's preview saw just one subscription in a wider range,
   // refresh the count before giving up: that transaction may have included newer subscriptions too. The count only
@@ -228,6 +293,14 @@ async function splitBatch(
       log(`${range} may have held more than the subscription at offset ${offset}: not split, left for the next run.`);
       return "failed";
     }
+    if (why === "refused") {
+      log(
+        `Subscription at offset ${offset} not sent: its fee is over the footprint guard's bound even on its own. ` +
+          "Left for the next run, moving on.",
+      );
+      state.refusedAlone.push(offset);
+      return "failed";
+    }
     const txid = err instanceof PiSubscriptionError && err.txid ? `txid ${err.txid}` : "no txid";
     const detail = err instanceof PiSubscriptionError && err.detail ? `, ${err.detail}` : "";
     log(
@@ -237,22 +310,27 @@ async function splitBatch(
     state.failedAlone.push(offset);
     return "failed";
   }
+  if (state.extras === 0) return defer(state, range);
   const half = Math.ceil(size / 2);
+  const reason =
+    why === "refused"
+      ? "pi-backend refused it before sending (fee over the guard's bound), and a smaller range costs less"
+      : "one subscription can fail the whole call";
   log(
-    `${range} failed on chain: one subscription can fail the whole call, so running ` +
-      `[${offset}, ${offset + half}) and [${offset + half}, ${offset + size}) separately (each a new transaction).`,
+    `${range} ${why === "refused" ? "not sent" : "failed on chain"}: ${reason}, so running ` +
+      `[${offset}, ${offset + half}) and [${offset + half}, ${offset + size}) separately.`,
   );
-  const first = await runBatch(settings, state, offset, half);
+  const first = await runBatch(settings, state, batch, offset, half);
   if (first === "stop") return "stop";
-  const second = await runBatch(settings, state, offset + half, size - half);
+  const second = await runBatch(settings, state, batch, offset + half, size - half);
   if (second === "stop") return "stop";
   // The size above came from the latest count before the failed transaction. Each part reports the service's
   // current total, so subscriptions added since then that fall in this range are run too, as the whole batch would
-  // have: the outer loop moves on past the range.
+  // have: the outer loop moves on past the range. They share this batch's recovery calls.
   for (let start = offset + size; start < Math.min(offset + limit, state.total); ) {
     const end = Math.min(offset + limit, state.total);
     log(`The service now has ${state.total} subscription(s): also running [${start}, ${end}).`);
-    if ((await runBatch(settings, state, start, end - start)) === "stop") return "stop";
+    if ((await runBatch(settings, state, batch, start, end - start)) === "stop") return "stop";
     start = end;
   }
   return "failed";
@@ -275,37 +353,55 @@ async function countSubscriptions(settings: Settings): Promise<number> {
   }
 }
 
-// Runs one batch and logs what it did. In submit mode, the job calls the SDK to send only if its preview would
-// charge someone or turn someone's auto-renew off. State can change after that preview, so a transaction that
-// lands can pay a fee even if it changes no subscriptions.
+// Previews one range and, in submit mode, submits it if the preview would charge someone or turn someone's
+// auto-renew off (a failed charge can still need that change; a failed count alone never splits anything). State can
+// change after the preview, so a transaction that lands can pay a fee even if it changes no subscriptions.
 async function processBatch(
   settings: Settings,
   state: RunState,
+  batch: Batch,
   offset: number,
   limit: number,
   range: string,
 ): Promise<BatchResult> {
   const { merchantSecret, serviceId, mode } = settings;
-  const simulated = await simulate(settings, offset, limit);
+  let simulated: BatchResult;
+  try {
+    simulated = await simulate(settings, offset, limit);
+  } catch (err) {
+    throw batchError("preview", err);
+  }
   if (shutdown) return shutdown;
-  // If the send fails, splitting and paging still use the latest count from this preview.
+  // If the submission fails, splitting and paging still use the latest count from this preview.
   state.total = simulated.total;
   if (mode === "simulate") return logBatch(range, mode, simulated);
   if (simulated.charged === 0 && simulated.failed === 0) {
     log(`${range} nothing due: skipped ${simulated.skipped} (not sent, no fee)`);
     return simulated;
   }
+  // The batch's first submit-mode call is its own; any later one takes a recovery call, even if pi-backend then
+  // refuses to send.
+  if (batch.submitted) {
+    if (state.extras === 0) throw DEFERRED;
+    state.extras -= 1;
+  }
+  batch.submitted = true;
+  state.calls += 1;
   inFlight = range;
   try {
-    const submitted = await SmartContract.Subscription.process(merchantSecret, serviceId, offset, limit);
-    const { txid, ledger, result } = submitted;
-    // When pi-backend retried, the first transaction was included and failed: its fee was paid too, so log it.
-    // (Read loosely: not every pi-backend 1.0.0 build declares firstAttempt on the result's type.)
-    const { firstAttempt } = submitted as { firstAttempt?: { txid: string; detail: string } };
-    const retried = firstAttempt
-      ? `; pi-backend retried it: first attempt ${firstAttempt.txid} failed with ${firstAttempt.detail}`
-      : "";
-    return logBatch(range, mode, result, `txid ${txid}, ledger ${ledger}${retried}`);
+    // pi-backend's own retry stays off: this job splits failed ranges instead, and the two don't stack. The guard
+    // prepares the first send for Pi RPC's minimum-balance mismatch (see doc/subscription-processing.md).
+    const { txid, ledger, result, guardFallback } = await SmartContract.Subscription.process(
+      merchantSecret,
+      serviceId,
+      offset,
+      limit,
+      { footprintGuard: true },
+    ).catch((err) => {
+      throw batchError("submit", err);
+    });
+    const guard = guardFallback ? `; guard ${guardFallback}` : "";
+    return logBatch(range, mode, result, `txid ${txid}, ledger ${ledger}${guard}`);
   } finally {
     inFlight = undefined;
   }
@@ -352,16 +448,13 @@ async function main(): Promise<number> {
     options: {
       simulate: { type: "boolean", default: false },
       start: { type: "boolean", default: false },
-      every: { type: "string" },
     },
   });
   // Bad flags or settings stop the job right away, even when it's meant to keep running.
   const sources = readSettingSources();
   const settings = readSettings(sources, values.simulate);
-  const keepRunning = values.start || values.every !== undefined;
-
-  if (!keepRunning) return (await run(settings)) ? 0 : 1;
-  const everyMinutes = readEveryMinutes(sources, values.every);
+  if (!values.start) return (await run(settings)) ? 0 : 1;
+  const everyMinutes = readEveryMinutes(sources);
 
   // One run at a time: the next run starts `everyMinutes` after the previous one ends, so runs never overlap.
   // A run that fails is reported on stderr with a line of its own ("RUN FAILED"), for alerts on the logs.

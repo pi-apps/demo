@@ -1,22 +1,24 @@
 // Preloaded with `node -r` in place of the real pi-backend, so the job can be tested without a network.
 //
 // FAKE_STEPS (JSON) scripts what each submit does, per batch offset: "ok", or an error code with an optional
-// detail after a colon (e.g. "transaction_not_confirmed:NOT_FOUND"). A "retried/" prefix sets firstAttempt, as
-// pi-backend does after its own retry, on the error or, with "retried/ok", on the result. An offset with no steps
-// always succeeds; an offset with steps fails the test run once they run out. The job sends every part of a split
+// detail after a colon (e.g. "transaction_not_confirmed:NOT_FOUND"). An offset with no steps always succeeds; an
+// offset with steps fails the test run once they run out. The job sends every part of a split
 // batch at the offset it starts at, so a batch's first half takes that offset's next step.
-// FAKE_PREVIEW_STEPS scripts the simulate calls the same way, in call order (default: always "ok"), and
+// FAKE_PREVIEW_STEPS scripts the simulate calls the same way, in call order (default: always "ok"),
+// FAKE_PREVIEW_STEPS_AT scripts them per offset ({ "60": ["rpc_error", "ok"] }) after FAKE_PREVIEW_STEPS, and
 // FAKE_COUNT_STEPS the simulate calls with limit 0, which the job uses to count the subscriptions.
 // Every batch has one subscription due, except the offsets in FAKE_NOTHING_DUE (JSON array). With FAKE_EVERY_DUE=1,
 // every subscription is due instead (a batch charges as many as it holds).
 // FAKE_BAD (JSON array of subscription offsets) are subscriptions whose charge the simulation counts as failed but
-// that make any transaction including them fail on chain (transaction_failed, invokeHostFunctionTrapped), as
-// pi-backend reports it after its own retry (firstAttempt set) when FAKE_BAD_RETRIED=1.
+// that make any transaction including them fail on chain (transaction_failed, invokeHostFunctionTrapped).
+// FAKE_REFUSED (JSON array of subscription offsets) make pi-backend refuse any submission including them before
+// sending (fee_too_high, no txid), as it does when the footprint guard's added fee is over its bound.
+// FAKE_GUARD_FALLBACK sets guardFallback on every submission's result and error.
 // Offsets in FAKE_FAILED_CHARGE have one failed charge and no successful charges.
 // FAKE_TOTAL is the service's subscription count. After FAKE_TOTAL_LATER_AFTER_CALLS calls (default 1),
 // FAKE_TOTAL_LATER, if set, becomes the subscription count (a subscription added or removed during the run).
 // FAKE_DELAY_MS makes every call take that long (after its FAKE line), like a real network request.
-// Every call is printed as a "FAKE" line, so tests can count them.
+// Every call is printed as a "FAKE" line, so tests can count them. Each submission also prints its options.
 const Module = require("module");
 
 class PiSubscriptionError extends Error {
@@ -34,12 +36,16 @@ const nothingDue = JSON.parse(process.env.FAKE_NOTHING_DUE ?? "[]");
 const failedCharge = JSON.parse(process.env.FAKE_FAILED_CHARGE ?? "[]");
 const steps = JSON.parse(process.env.FAKE_STEPS ?? "{}");
 const previewSteps = JSON.parse(process.env.FAKE_PREVIEW_STEPS ?? "[]");
+const previewStepsAt = JSON.parse(process.env.FAKE_PREVIEW_STEPS_AT ?? "{}");
+const previewsAt = {};
 const countSteps = JSON.parse(process.env.FAKE_COUNT_STEPS ?? "[]");
 const everyDue = process.env.FAKE_EVERY_DUE === "1";
 const bad = JSON.parse(process.env.FAKE_BAD ?? "[]");
-const BAD_STEP = `${process.env.FAKE_BAD_RETRIED === "1" ? "retried/" : ""}transaction_failed:txFailed: invokeHostFunctionTrapped`;
+const refused = JSON.parse(process.env.FAKE_REFUSED ?? "[]");
+const BAD_STEP = "transaction_failed:txFailed: invokeHostFunctionTrapped";
+const REFUSED_STEP = "fee_too_high";
+const GUARD_FALLBACK = process.env.FAKE_GUARD_FALLBACK || undefined;
 const DELAY_MS = Number(process.env.FAKE_DELAY_MS ?? 0);
-const RETRIED = "retried/";
 const delay = () => new Promise((resolve) => setTimeout(resolve, DELAY_MS));
 const calls = {};
 let previews = 0;
@@ -50,12 +56,13 @@ function total() {
   return totalCalls++ < TOTAL_LATER_AFTER_CALLS ? TOTAL : TOTAL_LATER;
 }
 
-const badIn = (offset, limit, count) => bad.filter((i) => i >= offset && i < Math.min(offset + limit, count)).length;
+const within = (list, offset, limit, count) => list.filter((i) => i >= offset && i < Math.min(offset + limit, count)).length;
+const badIn = (offset, limit, count) => within(bad, offset, limit, count);
 
 // What a batch holds: one due subscription unless the offset is in FAKE_NOTHING_DUE (see above for the rest).
 function batch(offset, limit, count) {
   const size = Math.max(0, Math.min(limit, count - offset));
-  if (everyDue || bad.length > 0) {
+  if (everyDue || bad.length > 0 || refused.length > 0) {
     const failed = badIn(offset, limit, count);
     const charged = everyDue ? size - failed : 0;
     return { charged, failed, skipped: size - charged - failed, total: count };
@@ -65,21 +72,15 @@ function batch(offset, limit, count) {
   return { charged, failed, skipped: size - charged - failed, total: count };
 }
 
-// A simulation is never sent, so its errors have no txid.
-const firstAttempt = (offset, attempt) => ({
-  txid: `tx${offset}-${attempt}-first`,
-  detail: "txFailed: invokeHostFunctionTrapped",
-});
-
+// A simulation is never sent, so its errors have no txid; neither do a failed RPC request or a refused fee.
 function fail(step, offset, attempt, simulated = false) {
-  const retried = step.startsWith(RETRIED);
-  const [code, ...rest] = step.slice(retried ? RETRIED.length : 0).split(":");
+  const [code, ...rest] = step.split(":");
   const detail = rest.length > 0 ? rest.join(":") : undefined;
-  const sent = !simulated && !["rpc_error", "simulation_failed"].includes(code);
+  const sent = !simulated && !["rpc_error", "simulation_failed", "fee_too_high"].includes(code);
   throw new PiSubscriptionError(code, {
     detail,
     txid: sent ? `tx${offset}-${attempt}` : undefined,
-    firstAttempt: retried ? firstAttempt(offset, attempt) : undefined,
+    guardFallback: simulated ? undefined : GUARD_FALLBACK,
   });
 }
 
@@ -96,7 +97,8 @@ const fake = {
           return batch(offset, limit, total());
         }
         if (options.mode === "simulate") {
-          const step = previewSteps[previews++] ?? "ok";
+          const at = (previewsAt[offset] = (previewsAt[offset] ?? 0) + 1);
+          const step = previewSteps[previews++] ?? previewStepsAt[offset]?.[at - 1] ?? "ok";
           console.log(`FAKE simulate ${offset} ${step}`);
           await delay();
           if (step !== "ok") fail(step, offset, previews, true);
@@ -105,12 +107,14 @@ const fake = {
         const attempt = (calls[offset] = (calls[offset] ?? 0) + 1);
         const count = total();
         let step = steps[offset] ? steps[offset][attempt - 1] : "ok";
-        if (step === "ok" && badIn(offset, limit, count) > 0) step = BAD_STEP;
+        if (step === "ok" && within(refused, offset, limit, count) > 0) step = REFUSED_STEP;
+        else if (step === "ok" && badIn(offset, limit, count) > 0) step = BAD_STEP;
         console.log(`FAKE submit ${offset} ${step} (limit ${limit})`);
+        console.log(`FAKE options ${JSON.stringify(options)}`);
         await delay();
         if (step === undefined) throw new Error(`no step scripted for offset ${offset}, attempt ${attempt}`);
         const result = { txid: `tx${offset}-${attempt}`, ledger: 1, result: batch(offset, limit, count) };
-        if (step === `${RETRIED}ok`) return { ...result, firstAttempt: firstAttempt(offset, attempt) };
+        if (GUARD_FALLBACK) result.guardFallback = GUARD_FALLBACK;
         if (step !== "ok") fail(step, offset, attempt);
         // Fill the pipe immediately before the job writes the transaction outcome.
         if (process.env.FAKE_OUTPUT_BYTES) console.log("X".repeat(Number(process.env.FAKE_OUTPUT_BYTES)));

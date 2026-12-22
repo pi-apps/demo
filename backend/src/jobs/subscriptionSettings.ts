@@ -1,7 +1,8 @@
 // Every setting of the subscription processing job, in one place.
 //
-// Only two are required: PI_MERCHANT_SECRET and PI_SUBSCRIPTION_SERVICE_ID (`yarn subscriptions:setup`
-// asks for them and saves them to backend/.subscriptions/settings.env). Everything else has a default that works as is.
+// Only two are required: PI_MERCHANT_SECRET and PI_SUBSCRIPTION_SERVICE_ID (put them in
+// backend/.subscriptions/settings.env, see backend/subscription-settings.env.example). Everything else has a default
+// that works as is.
 //
 //   Setting                               Default        What it does
 //   PI_MERCHANT_SECRET                    (required)     secret seed (S...) of the wallet that owns the service
@@ -17,9 +18,10 @@ import path from "path";
 
 const BACKEND = path.resolve(__dirname, "../..");
 
-// The folder and file `yarn subscriptions:setup` owns. The file holds only PI_MERCHANT_SECRET and
-// PI_SUBSCRIPTION_SERVICE_ID. docker-compose.yml mounts the folder read-only at /usr/src/app/.subscriptions, the same
-// place relative to the built code, so local runs and the container find the file the same way.
+// The folder and file that hold PI_MERCHANT_SECRET and PI_SUBSCRIPTION_SERVICE_ID, created by the operator (the guide
+// says to make the folder mode 700 and the file 600 before entering values; the job neither sets nor checks modes).
+// docker-compose.yml mounts the folder read-only at /usr/src/app/.subscriptions, the same place relative to the
+// built code, so local runs and the container find the file the same way.
 export const SETUP_DIRECTORY = path.join(BACKEND, ".subscriptions");
 export const SETUP_FILE = path.join(SETUP_DIRECTORY, "settings.env");
 
@@ -37,8 +39,8 @@ export function readRegularSettingsFile(file: string): Buffer {
   }
 }
 
-// Every raw setting, each from the first place that has it: the environment (even when blank there), then setup's
-// file, then backend/.env. Both files are optional. Used by the job and by the Docker PM2 config. It never changes
+// Every raw setting, each from the first place that has it: the environment (even when blank there), then
+// backend/.subscriptions/settings.env, then backend/.env. Both files are optional. Used by the job and by the Docker PM2 config. It never changes
 // process.env, so the PM2 config can pass the secret to the job alone. onUnreadable hears about a file that exists
 // but can't be read, by its path and error code only.
 export function readSettingSources(onUnreadable?: (file: string, code: string) => void): Record<string, string> {
@@ -57,7 +59,7 @@ export function readSettingSources(onUnreadable?: (file: string, code: string) =
   return { ...fromFile(path.join(BACKEND, ".env")), ...fromFile(SETUP_FILE), ...environment };
 }
 
-// What setup and the job accept. setup checks them before writing, so the file only ever holds these characters.
+// What the job accepts.
 export const SEED_PATTERN = /^S[A-Z2-7]{55}$/;
 export const SERVICE_ID_PATTERN = /^\d+$/;
 
@@ -93,7 +95,10 @@ export function readSettings(sources: Record<string, string>, simulate = false):
   if (!merchantSecret) missing.push("PI_MERCHANT_SECRET");
   if (!serviceId) missing.push("PI_SUBSCRIPTION_SERVICE_ID");
   if (missing.length > 0) {
-    throw new Error(`Missing ${missing.join(" and ")}. Run \`yarn subscriptions:setup\` to set them.`);
+    throw new Error(
+      `Missing ${missing.join(" and ")}. Set them in backend/.subscriptions/settings.env ` +
+        "(see doc/subscription-processing.md).",
+    );
   }
   // Checked here so that a typo stops the job right away, even when it's meant to keep running.
   if (!SEED_PATTERN.test(merchantSecret)) {
@@ -119,17 +124,13 @@ export function readSettings(sources: Record<string, string>, simulate = false):
   return { merchantSecret, serviceId, batchSize, mode };
 }
 
-// The interval for a job that keeps running, in minutes: the --every flag, else SUBSCRIPTION_PROCESS_EVERY_MINUTES.
-// Only read when the job keeps running, so a one-off run never fails over it.
-export function readEveryMinutes(sources: Record<string, string>, flag?: string): number {
-  const [name, text] =
-    flag !== undefined
-      ? ["--every", flag]
-      : ["SUBSCRIPTION_PROCESS_EVERY_MINUTES", setting(sources, "SUBSCRIPTION_PROCESS_EVERY_MINUTES")];
+// The interval for a job that keeps running (--start), in minutes: SUBSCRIPTION_PROCESS_EVERY_MINUTES. Only read
+// when the job keeps running, so a one-off run never fails over it.
+export function readEveryMinutes(sources: Record<string, string>): number {
   return wholeNumber(
-    name,
-    text,
-    flag === undefined ? DEFAULTS.everyMinutes : undefined,
+    "SUBSCRIPTION_PROCESS_EVERY_MINUTES",
+    setting(sources, "SUBSCRIPTION_PROCESS_EVERY_MINUTES"),
+    DEFAULTS.everyMinutes,
     MAX_EVERY_MINUTES,
     " (For more than about 24 days, schedule `yarn subscriptions:run` with cron instead.)",
   );

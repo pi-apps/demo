@@ -10,8 +10,10 @@ From the `backend` folder:
 ```shell
 yarn install
 
-yarn subscriptions:setup      # 1. once: enter your merchant secret seed and service id
-yarn subscriptions:preview    # 2. see what would be charged (spends nothing)
+mkdir -p .subscriptions && chmod 700 .subscriptions
+cp subscription-settings.env.example .subscriptions/settings.env && chmod 600 .subscriptions/settings.env
+# 1. edit .subscriptions/settings.env: your merchant secret seed and service id
+yarn subscriptions:preview    # 2. see what would be charged (spends nothing, checks the wallet owns the service)
 yarn subscriptions:start      # 3. run now, then wait 60 minutes after each run, until Ctrl-C
 ```
 
@@ -24,5 +26,4 @@ Settings, output, failure handling, costs and how to schedule it on a server (Do
 | --- | --- |
 | [`processSubscriptions.ts`](./processSubscriptions.ts) | The job: pages through the service's subscriptions and calls `process`, one batch per transaction. |
 | [`subscriptionSettings.ts`](./subscriptionSettings.ts) | Every setting and its default, and where they are read from (also used by [`docker/processes.config.js`](../../docker/processes.config.js)). |
-| [`setupSubscriptionProcessing.ts`](./setupSubscriptionProcessing.ts) | `yarn subscriptions:setup`: asks for the two required settings, checks them, saves them to `backend/.subscriptions/settings.env`. |
-| [`../../test/jobs/`](../../test/jobs/) | Tests: `yarn test:jobs` runs the job, setup and the Docker PM2 config against a fake `pi-backend` (no network, nothing spent). |
+| [`../../test/jobs/`](../../test/jobs/) | Tests: `yarn test:jobs` runs the job and the Docker PM2 config against a fake `pi-backend` (no network, nothing spent). |

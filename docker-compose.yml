@@ -32,8 +32,8 @@ services:
     ports:
       - "8000:8000"
     volumes:
-      # PI_MERCHANT_SECRET and PI_SUBSCRIPTION_SERVICE_ID for the subscription job: `yarn subscriptions:setup` writes
-      # them to backend/.subscriptions/settings.env, and backend/docker/processes.config.js passes them to the job
+      # PI_MERCHANT_SECRET and PI_SUBSCRIPTION_SERVICE_ID for the subscription job, in
+      # backend/.subscriptions/settings.env: backend/docker/processes.config.js passes them to the job
       # only (see doc/subscription-processing.md). Docker creates the folder empty if it's missing, and the app then
       # starts without the job.
       - ./backend/.subscriptions:/usr/src/app/.subscriptions:ro

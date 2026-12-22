@@ -20,7 +20,7 @@ function createSettingsPipe(dir) {
   return file;
 }
 
-// A copy of build/ in a temporary backend folder (setup writes ../../.subscriptions/settings.env relative to the
+// A copy of build/ in a temporary backend folder (the job reads ../../.subscriptions/settings.env relative to the
 // built file). Every sandbox is removed once all the tests have run.
 const sandboxes = [];
 after(() => sandboxes.forEach((dir) => fs.rmSync(dir, { recursive: true, force: true })));
@@ -73,30 +73,31 @@ describe("processSubscriptions: what happens when a batch fails", { concurrency:
     assert.match(r.out, /charged 2, failed 0, skipped 38 of 40 subscription\(s\); 0 batch\(es\) failed/);
   });
 
+  it("submits with the footprint guard on and pi-backend's own retry off", async () => {
+    const r = await job({});
+    assert.equal(r.code, 0, r.out);
+    assert.equal(r.count("FAKE submit"), 2);
+    assert.equal(r.count('FAKE options {"footprintGuard":true}'), 2);
+    assert.doesNotMatch(r.out, /"retry"/);
+  });
+
+  it("logs the guard's fallback reason on results and on errors, including a partial widening", async () => {
+    const reason = "partial: 1 of the 2 entries the affected transfers write couldn't be read";
+    const r = await job({ 20: ["simulation_failed"] }, { env: { FAKE_GUARD_FALLBACK: reason } });
+    assert.match(r.out, new RegExp(`\\[0, 20\\) charged 1, .*txid tx0-1, ledger 1; guard ${reason}\\)`));
+    assert.match(r.out, new RegExp(`\\[20, 40\\) FAILED: simulation_failed: .* \\| guard ${reason}`));
+  });
+
   for (const failure of ["transaction_rejected", "rpc_error"]) {
-    it(`retries a batch once after ${failure}, which can't have charged anyone`, async () => {
+    it(`retries a batch once after ${failure}, starting with a fresh preview`, async () => {
       const r = await job({ 0: [failure, "ok"] });
       assert.equal(r.code, 0, r.out);
+      assert.equal(r.count("FAKE simulate 0"), 2);
       assert.equal(r.count("FAKE submit 0"), 2);
       assert.equal(r.count("retrying in 5s"), 1);
-    });
-
-    it(`doesn't retry after ${failure} when pi-backend already retried (firstAttempt), and moves on`, async () => {
-      const r = await job({ 0: [`retried/${failure}`] });
-      assert.equal(r.code, 1);
-      assert.equal(r.count("FAKE submit 0"), 1);
-      assert.equal(r.count("retrying in"), 0);
-      assert.match(r.out, /not retried here: pi-backend already retried it/);
-      assert.equal(r.count("FAKE submit 20 ok"), 1);
+      assert.match(r.out, /3 submit call\(s\), 1 of 10 recovery call\(s\) used/);
     });
   }
-
-  it("logs the first attempt's txid when pi-backend's own retry succeeded, since its fee was paid too", async () => {
-    const r = await job({ 0: ["retried/ok"] });
-    assert.equal(r.code, 0, r.out);
-    assert.equal(r.count("FAKE submit 0"), 1);
-    assert.match(r.out, /\[0, 20\) charged 1, .*txid tx0-1, ledger 1; pi-backend retried it: first attempt tx0-1-first failed/);
-  });
 
   it("retries only once, then moves on to the next batch and exits 1", async () => {
     const r = await job({ 0: ["transaction_rejected", "transaction_rejected"] });
@@ -109,7 +110,6 @@ describe("processSubscriptions: what happens when a batch fails", { concurrency:
   for (const failure of [
     "transaction_not_confirmed:TIMEOUT",
     "transaction_not_confirmed:NOT_FOUND",
-    "retried/transaction_not_confirmed:NOT_FOUND",
     "unexpected_response",
   ]) {
     it(`stops the run without sending again after ${failure}, which may have landed`, async () => {
@@ -198,9 +198,9 @@ describe("processSubscriptions: splitting a batch that failed on chain", { concu
   // subscriber whose balance Pi's RPC and the network judge differently does.
   const oneBad = { FAKE_TOTAL: "20", FAKE_EVERY_DUE: "1", FAKE_BAD: "[7]" };
 
-  for (const retried of ["0", "1"]) {
-    it(`charges the other 19 in the same run and reports the one that fails${retried === "1" ? " (after pi-backend's own retry)" : ""}`, async () => {
-      const r = await job({}, { env: { ...oneBad, FAKE_BAD_RETRIED: retried } });
+  {
+    it("charges the other 19 in the same run, within 11 calls, and reports the one that fails", async () => {
+      const r = await job({}, { env: oneBad });
       assert.equal(r.code, 1, r.out);
       assert.match(r.out, /charged 19, failed 0, skipped 0 of 20 subscription\(s\); 1 batch\(es\) failed, including 1 subscription\(s\) that failed on chain on their own \(offset 7\)/);
       assert.match(r.out, /Subscription at offset 7 failed on chain on its own \(txid tx7-\d+, txFailed: invokeHostFunctionTrapped\)/);
@@ -211,8 +211,30 @@ describe("processSubscriptions: splitting a batch that failed on chain", { concu
       assert.equal(r.count("FAKE submit"), 9);
       assert.ok(r.count("FAKE submit") <= 1 + 2 * Math.ceil(Math.log2(20)));
       assert.equal(r.count("invokeHostFunctionTrapped (limit"), 5, "only the parts containing offset 7 fail");
+      assert.match(r.out, /9 submit call\(s\), 8 of 10 recovery call\(s\) used/);
     });
   }
+
+  it("with a batch size of 1, the bad subscription fails once and the other 19 renew", async () => {
+    const r = await job({}, { env: { ...oneBad, SUBSCRIPTION_PROCESS_BATCH_SIZE: "1" } });
+    assert.equal(r.code, 1, r.out);
+    assert.equal(r.count("FAKE submit 7 "), 1);
+    assert.equal(r.count("FAKE submit"), 20);
+    assert.match(r.out, /charged 19, failed 0, skipped 0 of 20 subscription\(s\); 1 batch\(es\) failed, including 1 subscription\(s\) that failed on chain on their own \(offset 7\)/);
+    assert.match(r.out, /20 submit call\(s\), 0 of 10 recovery call\(s\) used/);
+  });
+
+  it("splits a range pi-backend refused for its fee, and reports a refused singleton as unsent", async () => {
+    const r = await job({}, { env: { FAKE_TOTAL: "20", FAKE_EVERY_DUE: "1", FAKE_REFUSED: "[7]" } });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /\[0, 20\) FAILED: fee_too_high/);
+    assert.doesNotMatch(r.out, /fee_too_high.*txid/, "nothing was sent");
+    assert.match(r.out, /\[0, 20\) not sent: .*running \[0, 10\) and \[10, 20\) separately/);
+    assert.match(r.out, /Subscription at offset 7 not sent: its fee is over the footprint guard's bound/);
+    assert.match(r.out, /charged 19, .*1 subscription\(s\) not sent: fee over the guard's bound \(offset 7\)/);
+    assert.equal(r.count('FAKE options {"footprintGuard":true}'), r.count("FAKE submit"), "never without the guard");
+    assert.ok(r.count("FAKE submit") <= 11);
+  });
 
   it("keeps the transaction count within 1 + 2 * ceil(log2(n)) wherever the bad subscription is", async () => {
     for (const at of [0, 1, 10, 13, 19]) {
@@ -278,7 +300,7 @@ describe("processSubscriptions: splitting a batch that failed on chain", { concu
     assert.doesNotMatch(r.out, /failed on chain on (its|their) own/);
   });
 
-  it("also runs subscriptions added to the range during a split, which the outer loop moves past", async () => {
+  it("runs subscriptions added to the range during a split, and defers the twelfth call", async () => {
     // The count, preview and failed submit see 17. The split sees three more in the original range.
     const r = await job({}, {
       env: {
@@ -292,10 +314,58 @@ describe("processSubscriptions: splitting a batch that failed on chain", { concu
     assert.equal(r.code, 1, r.out);
     assert.match(r.out, /running \[0, 9\) and \[9, 17\) separately/);
     assert.match(r.out, /The service now has 20 subscription\(s\): also running \[17, 20\)\./);
-    assert.equal(r.count("FAKE submit 17 ok (limit 3)"), 1);
-    // Offset 0 takes five splits to isolate. The additional range needs its own submit.
+    // Offset 0 takes five splits to isolate: the batch's own call plus all ten recovery calls. The additional range
+    // belongs to the same top-level batch, so its call would be the twelfth: it is previewed, then deferred.
+    assert.equal(r.count("FAKE simulate 17"), 1);
+    assert.equal(r.count("FAKE submit 17"), 0);
+    assert.equal(r.count("FAKE submit"), 11);
+    assert.match(r.out, /\[17, 20\) deferred: no recovery calls left this run/);
+    assert.match(r.out, /charged 16, failed 0, skipped 0 of 20 subscription\(s\); 1 batch\(es\) failed, including 1 subscription\(s\) that failed on chain on their own \(offset 0\); deferred, no recovery calls left: \[17, 20\)\. 11 submit call\(s\), 10 of 10 recovery call\(s\) used\./);
+  });
+
+  it("gives growth into a new top-level batch its first call even with no recovery calls left", async () => {
+    // Two bad subscriptions in the first batch use up every recovery call; a 21st subscription then forms [20, 40).
+    const r = await job({}, {
+      env: { FAKE_TOTAL: "20", FAKE_TOTAL_LATER: "21", FAKE_TOTAL_LATER_AFTER_CALLS: "3", FAKE_EVERY_DUE: "1", FAKE_BAD: "[0, 19]" },
+    });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /\[10, 20\) deferred: no recovery calls left this run/);
+    assert.equal(r.count("FAKE submit 20 ok (limit 20)"), 1);
     assert.equal(r.count("FAKE submit"), 12);
-    assert.match(r.out, /charged 19, failed 0, skipped 0 of 20 subscription\(s\); 1 batch\(es\) failed, including 1 subscription\(s\) that failed on chain on their own \(offset 0\)/);
+    assert.match(r.out, /12 submit call\(s\), 10 of 10 recovery call\(s\) used/);
+  });
+
+  describe("a run of 100 due subscriptions that uses up its recovery calls early", () => {
+    // [0, 20) takes 9 calls to isolate offset 7 (8 recovery calls). [20, 40) fails too: its own call, then the last
+    // two recovery calls, after which [25, 30) and [30, 40) are deferred. [40, 60), [60, 80) and [80, 100) still get
+    // their own first call.
+    const env = { FAKE_TOTAL: "100", FAKE_EVERY_DUE: "1", FAKE_BAD: "[7, 27]" };
+
+    it("still previews a range after an RPC error and makes each later batch's first call, within 15 calls", async () => {
+      const r = await job({}, { env: { ...env, FAKE_PREVIEW_STEPS_AT: JSON.stringify({ 60: ["rpc_error", "ok"] }) } });
+      assert.equal(r.code, 1, r.out);
+      assert.equal(r.count("FAKE simulate 60"), 2);
+      assert.equal(r.count("FAKE submit 60"), 1);
+      assert.equal(r.count("FAKE submit 80"), 1);
+      assert.equal(r.count("FAKE submit"), 15);
+      assert.match(r.out, /\[25, 30\) deferred/);
+      assert.match(r.out, /\[30, 40\) deferred/);
+      // [0, 20), [0, 10), [5, 10) and [5, 8) to isolate offset 7, then [20, 40) and [20, 30). Nothing after that.
+      assert.equal(r.count("separately"), 6, "no split after the recovery calls run out");
+      assert.match(r.out, /deferred, no recovery calls left: \[25, 30\), \[30, 40\)\. 15 submit call\(s\), 10 of 10/);
+    });
+
+    it("doesn't repeat a refused submission without a recovery call", async () => {
+      const r = await job({ 80: ["transaction_rejected"] }, { env });
+      assert.equal(r.code, 1, r.out);
+      assert.equal(r.count("FAKE submit 80"), 1);
+      // Deferred straight away: no wait and no fresh preview for a submission it can't make.
+      assert.equal(r.count("FAKE simulate 80"), 1);
+      assert.doesNotMatch(r.out, /\[80, 100\) retrying/);
+      assert.match(r.out, /\[80, 100\) deferred: no recovery calls left this run/);
+      assert.equal(r.count("FAKE submit"), 15);
+    });
+
   });
 
   it("charges every part of a batch whose first split succeeds, and still reports the batch", async () => {
@@ -382,13 +452,20 @@ describe("processSubscriptions: modes and settings", { concurrency: true }, () =
     }
   });
 
-  for (const every of ["", "0", "0.5", "35792"]) {
-    it(`refuses --every ${JSON.stringify(every)} (a whole number of minutes from 1 to 35791)`, async () => {
-      const r = await job({}, { args: ["--every", every] });
+  for (const every of ["0", "0.5", "35792"]) {
+    it(`refuses SUBSCRIPTION_PROCESS_EVERY_MINUTES=${every} with --start (whole minutes from 1 to 35791)`, async () => {
+      const r = await job({}, { args: ["--start"], env: { SUBSCRIPTION_PROCESS_EVERY_MINUTES: every } });
       assert.equal(r.code, 1);
-      assert.match(r.out, /--every must be a whole number from 1 to 35791/);
+      assert.match(r.out, /SUBSCRIPTION_PROCESS_EVERY_MINUTES must be a whole number from 1 to 35791/);
     });
   }
+
+  it("no longer accepts --every", async () => {
+    const r = await job({}, { args: ["--every", "5"] });
+    assert.equal(r.code, 1);
+    assert.match(r.out, /Unknown option '--every'/);
+    assert.equal(r.count("FAKE"), 0);
+  });
 
   it("ignores the interval setting when it runs once", async () => {
     const r = await job({}, { args: ["--simulate"], env: { SUBSCRIPTION_PROCESS_EVERY_MINUTES: "50000" } });
@@ -526,216 +603,6 @@ describe("processSubscriptions: modes and settings", { concurrency: true }, () =
   });
 });
 
-describe("setupSubscriptionProcessing", { concurrency: true }, () => {
-  // The fake check takes a moment, like the real one: piped input has ended by the time the last question is asked.
-  const setup = (answers, env, prepare) =>
-    run("setupSubscriptionProcessing.js", {
-      input: answers.join("\n") + "\n",
-      env: { FAKE_DELAY_MS: "300", ...env },
-      prepare,
-    });
-  const read = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null);
-  const setupDirectory = (dir) => path.join(dir, "backend/.subscriptions");
-  const setupFile = (dir) => path.join(setupDirectory(dir), "settings.env");
-  const mode = (file) => fs.statSync(file).mode & 0o777;
-  const expectedFile = (seed, id) =>
-    "# Written by `yarn subscriptions:setup`, which replaces this whole file each time it runs.\n" +
-    "# Never commit or share it. Put other settings in backend/.env (local runs) or the root .env (Docker).\n" +
-    `PI_MERCHANT_SECRET=${seed}\nPI_SUBSCRIPTION_SERVICE_ID=${id}\n`;
-
-  it("checks the values, then writes only backend/.subscriptions/settings.env, mode 600 in a 700 folder", async () => {
-    // Files setup used to edit in place, including a bare CR that once moved the seed into MONGODB_PASSWORD.
-    const rootEnv = "# Settings\nMONGODB_PASSWORD=ordinary\r";
-    const backendEnv = "PORT=8000\r\nMESSAGE='a\rb'\n";
-    const r = await setup([SECRET, "42"], { PI_MERCHANT_SECRET: "", PI_SUBSCRIPTION_SERVICE_ID: "" }, (dir) => {
-      fs.writeFileSync(path.join(dir, ".env"), rootEnv);
-      fs.writeFileSync(path.join(dir, "backend/.env"), backendEnv);
-    });
-    assert.equal(r.code, 0, r.out);
-    assert.equal(r.count("FAKE count ok"), 1);
-    assert.equal(r.count("FAKE simulate"), 0);
-    assert.equal(r.count("FAKE submit"), 0);
-    assert.equal(read(setupFile(r.dir)), expectedFile(SECRET, "42"));
-    assert.equal(mode(setupFile(r.dir)), 0o600);
-    assert.equal(mode(setupDirectory(r.dir)), 0o700);
-    assert.deepEqual(fs.readdirSync(setupDirectory(r.dir)), ["settings.env"]);
-    assert.equal(read(path.join(r.dir, ".env")), rootEnv);
-    assert.equal(read(path.join(r.dir, "backend/.env")), backendEnv);
-    assert.match(r.out, /Saved to backend[/\\]\.subscriptions[/\\]settings\.env/);
-    assert.match(r.out, /`docker-compose up -d --build --force-recreate backend` from the repository root/);
-    assert.match(r.out, /project network needs to be recreated, see doc\/subscription-processing\.md/);
-    assert.doesNotMatch(r.out, /Note:/);
-    assert.ok(!r.out.includes(SECRET), "the secret is never printed");
-  });
-
-  it("replaces an existing file whole, atomically, and tightens the file to 600 and the folder to 700", async () => {
-    const old = `PI_MERCHANT_SECRET=S${"B".repeat(55)}\nPI_SUBSCRIPTION_SERVICE_ID=1\nSUBSCRIPTION_PROCESS_MODE=submit\n`;
-    const r = await setup([SECRET, "42"], {}, (dir) => {
-      // As Docker leaves a folder it created for the mount.
-      fs.mkdirSync(setupDirectory(dir), { mode: 0o755 });
-      fs.chmodSync(setupDirectory(dir), 0o755);
-      fs.writeFileSync(setupFile(dir), old, { mode: 0o644 });
-      // A hard link to the old file keeps the old contents: the new file is renamed into place, not written into it.
-      fs.linkSync(setupFile(dir), path.join(dir, "original"));
-    });
-    assert.equal(r.code, 0, r.out);
-    assert.equal(read(setupFile(r.dir)), expectedFile(SECRET, "42"));
-    assert.equal(mode(setupFile(r.dir)), 0o600);
-    assert.equal(mode(setupDirectory(r.dir)), 0o700);
-    assert.equal(read(path.join(r.dir, "original")), old);
-    // No temporary files are left behind.
-    assert.deepEqual(fs.readdirSync(setupDirectory(r.dir)), ["settings.env"]);
-  });
-
-  it("saves readable settings even when the umask removes owner permissions", async () => {
-    const r = await setup([SECRET, "42"], { NODE_OPTIONS: "--require ./restrictive-umask.js" }, (dir) => {
-      fs.writeFileSync(path.join(dir, "restrictive-umask.js"), "process.umask(0o777);\n");
-    });
-    assert.equal(r.code, 0, r.out);
-    assert.equal(mode(setupDirectory(r.dir)), 0o700);
-    assert.equal(mode(setupFile(r.dir)), 0o600);
-    assert.equal(read(setupFile(r.dir)), expectedFile(SECRET, "42"));
-  });
-
-  it("keeps the existing settings when a short write is followed by a write error", async () => {
-    const old = `PI_MERCHANT_SECRET=S${"B".repeat(55)}\nPI_SUBSCRIPTION_SERVICE_ID=7\n`;
-    const r = await setup([SECRET, "42"], { NODE_OPTIONS: "--require ./limit-settings-write.js" }, (dir) => {
-      fs.mkdirSync(setupDirectory(dir), { mode: 0o700 });
-      fs.writeFileSync(setupFile(dir), old, { mode: 0o600 });
-      fs.writeFileSync(path.join(dir, "limit-settings-write.js"), `
-        const fs = require("node:fs");
-        const open = fs.openSync;
-        const write = fs.writeSync;
-        let settingsFd;
-        let partialWrite = false;
-        fs.openSync = (file, flags, ...args) => {
-          const fd = open(file, flags, ...args);
-          if (flags === "wx" && typeof file === "string" && file.includes("/.settings.env.")) settingsFd = fd;
-          return fd;
-        };
-        fs.writeSync = (fd, data, ...args) => {
-          if (fd !== settingsFd) return write(fd, data, ...args);
-          if (partialWrite) throw new Error("Simulated settings write failure");
-          partialWrite = true;
-          return write(fd, Buffer.from(data).subarray(0, 64));
-        };
-      `);
-    });
-    assert.equal(r.code, 1, r.out);
-    assert.match(r.out, /Simulated settings write failure/);
-    assert.doesNotMatch(r.out, /Saved to/);
-    assert.equal(read(setupFile(r.dir)), old);
-    assert.deepEqual(fs.readdirSync(setupDirectory(r.dir)), ["settings.env"]);
-  });
-
-  it("refuses to replace a symlinked file and leaves it and its target alone", async () => {
-    const r = await setup([SECRET, "42"], {}, (dir) => {
-      fs.mkdirSync(setupDirectory(dir), { mode: 0o700 });
-      fs.writeFileSync(path.join(dir, "backend/settings"), "PORT=8000\n");
-      fs.symlinkSync("../settings", setupFile(dir));
-    });
-    assert.equal(r.code, 1, r.out);
-    assert.match(r.out, /isn't a regular file/);
-    assert.equal(fs.readlinkSync(setupFile(r.dir)), "../settings");
-    assert.equal(read(path.join(r.dir, "backend/settings")), "PORT=8000\n");
-    assert.deepEqual(fs.readdirSync(setupDirectory(r.dir)), ["settings.env"]);
-    assert.ok(!r.out.includes(SECRET), "the secret is never printed");
-  });
-
-  it("refuses a symlinked folder and writes nothing through it", async () => {
-    const r = await setup([SECRET, "42"], {}, (dir) => {
-      fs.mkdirSync(path.join(dir, "elsewhere"), { mode: 0o755 });
-      fs.symlinkSync("../elsewhere", setupDirectory(dir));
-    });
-    assert.equal(r.code, 1, r.out);
-    assert.match(r.out, /backend[/\\]\.subscriptions isn't a folder, so nothing was saved/);
-    assert.equal(fs.readlinkSync(setupDirectory(r.dir)), "../elsewhere");
-    assert.deepEqual(fs.readdirSync(path.join(r.dir, "elsewhere")), []);
-    assert.equal(mode(path.join(r.dir, "elsewhere")), 0o755);
-    assert.ok(!r.out.includes(SECRET), "the secret is never printed");
-  });
-
-  it("refuses a plain file where the folder should be", async () => {
-    const r = await setup([SECRET, "42"], {}, (dir) => fs.writeFileSync(setupDirectory(dir), "x\n"));
-    assert.equal(r.code, 1, r.out);
-    assert.match(r.out, /isn't a folder/);
-    assert.equal(read(setupDirectory(r.dir)), "x\n");
-  });
-
-  it("refuses a named pipe where the settings file should be", { skip: process.platform === "win32" }, async () => {
-    const r = await run("setupSubscriptionProcessing.js", {
-      input: `${SECRET}\n42\n`,
-      prepare: createSettingsPipe,
-      stopAfterMs: 3000,
-    });
-    assert.equal(r.code, 1, r.out);
-    assert.match(r.out, /isn't a regular file/);
-    assert.ok(fs.lstatSync(setupFile(r.dir)).isFIFO());
-  });
-
-  it("disables terminal echo for the seed even when stdout is piped", async () => {
-    const r = await setup([SECRET, "42"], { NODE_OPTIONS: "--require ./terminal-stdin.js" }, (dir) => {
-      // Model a TTY input without needing a platform-specific command to allocate a pseudo-terminal.
-      fs.writeFileSync(path.join(dir, "terminal-stdin.js"), `
-        process.stdin.isTTY = true;
-        process.stdin.setRawMode = (enabled) => console.error(enabled ? "raw mode on" : "raw mode off");
-      `);
-    });
-    assert.equal(r.code, 0, r.out);
-    assert.match(r.out, /raw mode on/);
-    assert.match(r.out, /raw mode off/);
-    assert.ok(!r.out.includes(SECRET), "the secret is never printed");
-  });
-
-  it("cancels without writing settings when Ctrl-C is pressed during the ownership check", async () => {
-    const r = await setup([SECRET, "42"], { NODE_OPTIONS: "--require ./interrupt-check.js" }, (dir) => {
-      fs.writeFileSync(path.join(dir, "interrupt-check.js"), `
-        process.stdin.isTTY = true;
-        process.stdin.setRawMode = () => {};
-        const log = console.log;
-        console.log = (message) => {
-          log(message);
-          if (message === "FAKE count ok") {
-            process.stdin.emit("keypress", "\\x03", { ctrl: true, name: "c" });
-          }
-        };
-      `);
-    });
-    assert.match(r.out, /FAKE count ok/);
-    assert.equal(r.code, 130, r.out);
-    assert.equal(read(setupFile(r.dir)), null);
-    assert.equal(fs.existsSync(setupDirectory(r.dir)), false);
-  });
-
-  for (const [answers, message] of [
-    [["S" + "a".repeat(55), "42"], /secret seed must be 56 characters/],
-    [[SECRET, "4 2"], /service id must be a whole number/],
-  ]) {
-    it(`saves nothing and checks nothing when a value is malformed: ${message.source}`, async () => {
-      const r = await setup(answers);
-      assert.equal(r.code, 1, r.out);
-      assert.match(r.out, message);
-      assert.equal(r.count("FAKE count"), 0);
-      assert.equal(read(setupFile(r.dir)), null);
-      assert.ok(!r.out.includes(answers[0]), "the seed is never printed");
-    });
-  }
-
-  it("saves nothing when the check fails", async () => {
-    const r = await setup([SECRET, "42"], { FAKE_COUNT_STEPS: JSON.stringify(["simulation_failed"]) });
-    assert.equal(r.code, 1);
-    assert.match(r.out, /Not saved/);
-    assert.equal(read(setupFile(r.dir)), null);
-  });
-
-  it("saves nothing when the input ends early", async () => {
-    const r = await setup([SECRET]);
-    assert.equal(r.code, 1);
-    assert.match(r.out, /Setup cancelled/);
-    assert.equal(read(setupFile(r.dir)), null);
-  });
-});
-
 describe("settings files", { concurrency: true }, () => {
   const unset = { PI_MERCHANT_SECRET: undefined, PI_SUBSCRIPTION_SERVICE_ID: undefined };
   const files = (subscriptions, env) => (dir) => {
@@ -746,7 +613,7 @@ describe("settings files", { concurrency: true }, () => {
     if (env) fs.writeFileSync(path.join(dir, "backend/.env"), env);
   };
 
-  it("reads backend/.subscriptions/settings.env (where setup saves) even when started from another folder", async () => {
+  it("reads backend/.subscriptions/settings.env even when started from another folder", async () => {
     const r = await job({}, {
       args: ["--simulate"],
       env: unset,
@@ -766,7 +633,7 @@ describe("settings files", { concurrency: true }, () => {
     assert.match(r.out, /Processing service 98/);
   });
 
-  it("falls back to backend/.env if the setup file is a named pipe", { skip: process.platform === "win32" }, async () => {
+  it("falls back to backend/.env if the settings file is a named pipe", { skip: process.platform === "win32" }, async () => {
     const r = await job({}, {
       args: ["--simulate"],
       env: unset,
@@ -892,7 +759,7 @@ describe("Docker: docker/processes.config.js", () => {
   };
   const apps = (env, settings) => load(env, settings).apps;
   const jobOf = (list) => list.find((app) => app.name === "process-subscriptions");
-  const fileWith = (seed, id) => `# Written by setup\nPI_MERCHANT_SECRET=${seed}\nPI_SUBSCRIPTION_SERVICE_ID=${id}\n`;
+  const fileWith = (seed, id) => `# Subscription settings\nPI_MERCHANT_SECRET=${seed}\nPI_SUBSCRIPTION_SERVICE_ID=${id}\n`;
 
   it("runs the job's own loop (--start) when both settings are set, so runs never overlap", () => {
     const job = jobOf(apps({ PI_SUBSCRIPTION_SERVICE_ID: "7", PI_MERCHANT_SECRET: SECRET }));
@@ -961,5 +828,16 @@ describe("Docker: docker/processes.config.js", () => {
     const { apps: list, stderr } = load({}, createSettingsPipe);
     assert.deepEqual(list.map((app) => app.name), ["demoapp-backend"]);
     assert.match(stderr, /Couldn't read subscription settings .* \(not a regular file\)/);
+  });
+});
+
+describe("doc/subscription-processing.md", () => {
+  const guide = fs.readFileSync(path.join(BACKEND, "../doc/subscription-processing.md"), "utf8");
+  it("tells operators to set the permissions themselves: 700 on the folder, 600 on the file", () => {
+    assert.match(guide, /chmod 700 backend\/\.subscriptions/);
+    assert.match(guide, /chmod 600 backend\/\.subscriptions\/settings\.env/);
+  });
+  it("records the bundled SDK's source commit", () => {
+    assert.match(guide, /912658a1fde443a76381a2597cb174220e5b7abe/);
   });
 });
